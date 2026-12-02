@@ -1,0 +1,270 @@
+/*
+ * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package com.aws.greengrass.util.platforms.unix;
+
+import com.aws.greengrass.logging.impl.GreengrassLogMessage;
+import com.aws.greengrass.logging.impl.Slf4jLogAdapter;
+import com.aws.greengrass.testcommons.testutilities.GGExtension;
+import com.aws.greengrass.util.platforms.unix.SudoCapabilityDetector.BinaryKey;
+import com.aws.greengrass.util.platforms.unix.SudoCapabilityDetector.Capability;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.extension.ExtendWith;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
+
+@ExtendWith({GGExtension.class})
+@DisabledOnOs(OS.WINDOWS)
+class SudoCapabilityDetectorTest {
+    private static final Path SUDO = Paths.get("/usr/bin/sudo");
+    private static final BinaryKey SUDO_RS =
+            new BinaryKey(SUDO, Paths.get("/usr/lib/cargo/bin/sudo"), 1_000L, 2_000L);
+    private static final BinaryKey CLASSIC = new BinaryKey(SUDO, Paths.get("/usr/bin/sudo.ws"), 3_000L, 4_000L);
+
+    private final AtomicReference<BinaryKey> binary = new AtomicReference<>(SUDO_RS);
+    private final AtomicReference<String> versionLine = new AtomicReference<>("sudo-rs 0.2.13-0ubuntu1.2");
+    private final AtomicReference<IOException> probeFailure = new AtomicReference<>();
+    private final AtomicInteger probes = new AtomicInteger();
+    private final AtomicLong now = new AtomicLong(1_000_000L);
+    private final List<GreengrassLogMessage> logs = new CopyOnWriteArrayList<>();
+    private final Consumer<GreengrassLogMessage> listener = m -> {
+        if ("sudo-capability-detected".equals(m.getEventType())) {
+            logs.add(m);
+        }
+    };
+    private SudoCapabilityDetector detector;
+
+    @BeforeEach
+    void setUp() {
+        detector = new SudoCapabilityDetector(binary::get, sudo -> {
+            probes.incrementAndGet();
+            IOException failure = probeFailure.get();
+            if (failure != null) {
+                throw failure;
+            }
+            return versionLine.get();
+        }, now::get);
+        Slf4jLogAdapter.addGlobalListener(listener);
+    }
+
+    @AfterEach
+    void tearDown() {
+        Slf4jLogAdapter.removeGlobalListener(listener);
+        System.clearProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY);
+    }
+
+    private List<GreengrassLogMessage> logsAt(String level) {
+        return logs.stream().filter(m -> level.equals(m.getLevel())).collect(Collectors.toList());
+    }
+
+    @Test
+    void GIVEN_classic_version_lines_WHEN_parse_THEN_classic() {
+        for (String line : new String[]{"Sudo version 1.9.17p2", "Sudo version 1.8.20p2", "Sudo version 1.9.15p5"}) {
+            assertThat(line, SudoCapabilityDetector.parse(line).getCapability(), is(Capability.CLASSIC));
+        }
+        assertThat(SudoCapabilityDetector.parse("Sudo version 1.9.17p2").getVersion(), is("1.9.17p2"));
+    }
+
+    @Test
+    void GIVEN_sudo_rs_0_2_7_or_later_WHEN_parse_THEN_list_supported() {
+        for (String line : new String[]{"sudo-rs 0.2.13", "sudo-rs 0.2.7", "sudo-rs 0.2.8", "sudo-rs 0.2.15",
+                "sudo-rs 1.0.0", "sudo-rs 0.3.0", "sudo-rs 0.2.13-0ubuntu1.2"}) {
+            assertThat(line, SudoCapabilityDetector.parse(line).getCapability(), is(Capability.SUDO_RS_WITH_LIST));
+        }
+    }
+
+    @Test
+    void GIVEN_sudo_rs_older_than_0_2_7_WHEN_parse_THEN_list_not_supported() {
+        for (String line : new String[]{"sudo-rs 0.2.6", "sudo-rs 0.2.5", "sudo-rs 0.1.9"}) {
+            assertThat(line, SudoCapabilityDetector.parse(line).getCapability(),
+                    is(Capability.SUDO_RS_WITHOUT_LIST));
+        }
+    }
+
+    @Test
+    void GIVEN_unrecognized_output_WHEN_parse_THEN_unknown() {
+        for (String line : new String[]{"", "garbage", "Sudo version x.y", "sudo-rs", "sudo-rs abc",
+                "doas 6.8", "sudo-rs 99999999999.0.0"}) {
+            assertThat(line, SudoCapabilityDetector.parse(line).getCapability(), is(Capability.UNKNOWN));
+        }
+        assertThat(SudoCapabilityDetector.parse(null).getCapability(), is(Capability.UNKNOWN));
+    }
+
+    @Test
+    void GIVEN_sudo_not_on_PATH_WHEN_detect_THEN_unknown_without_probe() {
+        binary.set(null);
+        assertThat(detector.detect(), is(Capability.UNKNOWN));
+        assertThat(probes.get(), is(0));
+    }
+
+    @Test
+    void GIVEN_same_binary_WHEN_detect_twice_THEN_probe_runs_once_and_info_logged_once() {
+        assertThat(detector.detect(), is(Capability.SUDO_RS_WITH_LIST));
+        assertThat(detector.detect(), is(Capability.SUDO_RS_WITH_LIST));
+        assertThat(probes.get(), is(1));
+        List<GreengrassLogMessage> info = logsAt("INFO");
+        assertThat(info, hasSize(1));
+        assertThat(info.get(0).getContexts().get("flavor"), is("sudo-rs"));
+        assertThat(info.get(0).getContexts().get("version"), is("0.2.13-0ubuntu1.2"));
+        assertThat(info.get(0).getContexts().get("envMode"), is("list"));
+        assertThat(info.get(0).getContexts().get("path"), is("/usr/lib/cargo/bin/sudo"));
+    }
+
+    @Test
+    void GIVEN_binary_switched_WHEN_detect_THEN_probe_reruns_and_new_result_logged() {
+        assertThat(detector.detect(), is(Capability.SUDO_RS_WITH_LIST));
+        binary.set(CLASSIC);
+        versionLine.set("Sudo version 1.9.17p2");
+        assertThat(detector.detect(), is(Capability.CLASSIC));
+        binary.set(SUDO_RS);
+        versionLine.set("sudo-rs 0.2.13-0ubuntu1.2");
+        assertThat(detector.detect(), is(Capability.SUDO_RS_WITH_LIST));
+        assertThat(probes.get(), is(3));
+        List<String> flavors = logsAt("INFO").stream().map(m -> m.getContexts().get("flavor"))
+                .collect(Collectors.toList());
+        assertThat(flavors.toString(), is("[sudo-rs, classic, sudo-rs]"));
+    }
+
+    @Test
+    void GIVEN_binary_modified_in_place_WHEN_detect_THEN_probe_reruns() {
+        assertThat(detector.detect(), is(Capability.SUDO_RS_WITH_LIST));
+        binary.set(new BinaryKey(SUDO, SUDO_RS.getRealPath(), SUDO_RS.getLastModifiedMillis() + 1,
+                SUDO_RS.getSize()));
+        assertThat(detector.detect(), is(Capability.SUDO_RS_WITH_LIST));
+        assertThat(probes.get(), is(2));
+    }
+
+    @Test
+    void GIVEN_probe_failure_WHEN_detect_THEN_unknown_retried_only_after_5_minutes_and_warned_once() {
+        probeFailure.set(new IOException("sudo -V did not finish within 5 seconds"));
+        assertThat(detector.detect(), is(Capability.UNKNOWN));
+        now.addAndGet(TimeUnit.MINUTES.toMillis(4));
+        assertThat(detector.detect(), is(Capability.UNKNOWN));
+        assertThat(probes.get(), is(1));
+
+        now.addAndGet(TimeUnit.MINUTES.toMillis(2));
+        assertThat(detector.detect(), is(Capability.UNKNOWN));
+        assertThat(probes.get(), is(2));
+        List<GreengrassLogMessage> warn = logsAt("WARN");
+        assertThat(warn, hasSize(1));
+        assertThat(warn.get(0).getContexts().get("detail"), containsString("did not finish"));
+
+        probeFailure.set(null);
+        now.addAndGet(TimeUnit.MINUTES.toMillis(6));
+        assertThat(detector.detect(), is(Capability.SUDO_RS_WITH_LIST));
+        assertThat(probes.get(), is(3));
+    }
+
+    @Test
+    void GIVEN_unrecognized_output_WHEN_detect_THEN_unknown_kept_for_that_binary_and_warned_once() {
+        versionLine.set("something else 1.0");
+        assertThat(detector.detect(), is(Capability.UNKNOWN));
+        now.addAndGet(TimeUnit.MINUTES.toMillis(10));
+        assertThat(detector.detect(), is(Capability.UNKNOWN));
+        assertThat(probes.get(), is(1));
+        assertThat(logsAt("WARN"), hasSize(1));
+        assertThat(logsAt("WARN").get(0).getContexts().get("detail"), is("something else 1.0"));
+    }
+
+    @Test
+    void GIVEN_sudo_rs_older_than_0_2_7_WHEN_detect_twice_THEN_one_error_naming_the_fix() {
+        versionLine.set("sudo-rs 0.2.5");
+        assertThat(detector.detect(), is(Capability.SUDO_RS_WITHOUT_LIST));
+        assertThat(detector.detect(), is(Capability.SUDO_RS_WITHOUT_LIST));
+        List<GreengrassLogMessage> errors = logsAt("ERROR");
+        assertThat(errors, hasSize(1));
+        assertThat(errors.get(0).getMessage(), containsString("0.2.7"));
+        assertThat(errors.get(0).getMessage(), containsString("update-alternatives --set sudo /usr/bin/sudo.ws"));
+        assertThat(detector.useEnvironmentNameList(), is(false));
+    }
+
+    @Test
+    void GIVEN_concurrent_callers_WHEN_detect_THEN_single_probe() throws Exception {
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(8);
+        try {
+            List<Future<Capability>> results = new CopyOnWriteArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                results.add(executor.submit(() -> {
+                    start.await();
+                    return detector.detect();
+                }));
+            }
+            start.countDown();
+            for (Future<Capability> result : results) {
+                assertThat(result.get(10, TimeUnit.SECONDS), is(Capability.SUDO_RS_WITH_LIST));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(probes.get(), is(1));
+    }
+
+    @Test
+    void GIVEN_override_property_WHEN_useEnvironmentNameList_THEN_override_applied_without_probe() {
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "all");
+        assertThat(detector.useEnvironmentNameList(), is(false));
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, " List ");
+        binary.set(CLASSIC);
+        versionLine.set("Sudo version 1.9.17p2");
+        assertThat(detector.useEnvironmentNameList(), is(true));
+        assertThat(probes.get(), is(0));
+    }
+
+    @Test
+    void GIVEN_auto_or_empty_or_invalid_override_WHEN_useEnvironmentNameList_THEN_detection_decides() {
+        assertThat(detector.useEnvironmentNameList(), is(true));
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "auto");
+        assertThat(detector.useEnvironmentNameList(), is(true));
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "");
+        assertThat(detector.useEnvironmentNameList(), is(true));
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "sometimes");
+        assertThat(detector.useEnvironmentNameList(), is(true));
+        assertThat(detector.useEnvironmentNameList(), is(true));
+        assertThat(logsAt("WARN"), hasSize(1));
+        assertThat(logsAt("WARN").get(0).getContexts().get("override"), is("sometimes"));
+
+        binary.set(CLASSIC);
+        versionLine.set("Sudo version 1.9.17p2");
+        assertThat(detector.useEnvironmentNameList(), is(false));
+    }
+
+    @Test
+    void GIVEN_real_sudo_on_this_host_WHEN_resolve_and_probe_THEN_no_exception() throws Exception {
+        // Exercises the real resolver and prober; the answer depends on the host, so only the shape is checked
+        BinaryKey key = SudoCapabilityDetector.resolveSudoOnPath();
+        if (key != null) {
+            assertThat(key.getRealPath().isAbsolute(), is(true));
+            try {
+                SudoCapabilityDetector.parse(SudoCapabilityDetector.readVersionLine(key.getInvocationPath()));
+            } catch (IOException e) {
+                // a sudo that cannot run here is reported as a probe failure, which is also fine
+            }
+        }
+    }
+}

@@ -41,6 +41,11 @@ import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionWithMessage;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -331,9 +336,35 @@ class GenericExternalServiceTest extends GGServiceTestUtil {
     void GIVEN_runwith_info_WHEN_exec_add_group_THEN_use_runwith() throws Exception {
         ges.runWith = RunWith.builder().user("foo").group("bar").build();
 
+        // classic sudo command line, whatever sudo the test host has
+        System.setProperty("aws.greengrass.sudo.envPreservation", "all");
         try (Exec exec = ges.addUserGroup(Platform.getInstance().createNewProcessRunner().withExec("echo", "hello"))) {
             assertThat(exec.getCommand(), arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "-g", "bar",
                     "--", "echo", "hello"));
+        } finally {
+            System.clearProperty("aws.greengrass.sudo.envPreservation");
+        }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void GIVEN_runwith_info_on_sudo_rs_WHEN_exec_add_group_THEN_preserve_env_list() throws Exception {
+        ges.runWith = RunWith.builder().user("foo").group("bar").build();
+
+        // sudo-rs command line, whatever sudo the test host has
+        System.setProperty("aws.greengrass.sudo.envPreservation", "list");
+        try (Exec exec = ges.addUserGroup(Platform.getInstance().createNewProcessRunner().withExec("echo", "hello"))) {
+            exec.setenv("SVCUID", "svcuid-secret-value");
+            String[] command = exec.getCommand();
+            assertThat(Arrays.asList(command).subList(0, 3), contains("sudo", "-n", "-H"));
+            assertThat(command[3], startsWith("--preserve-env="));
+            assertThat(Arrays.asList(command[3].substring("--preserve-env=".length()).split(",")),
+                    hasItem("SVCUID"));
+            assertThat(Arrays.asList(command).subList(command.length - 7, command.length),
+                    contains("-u", "foo", "-g", "bar", "--", "echo", "hello"));
+            assertThat(String.join(" ", command), not(containsString("svcuid-secret-value")));
+        } finally {
+            System.clearProperty("aws.greengrass.sudo.envPreservation");
         }
     }
 
