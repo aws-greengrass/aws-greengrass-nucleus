@@ -7,13 +7,21 @@ package com.aws.greengrass.util.platforms.unix;
 
 import com.aws.greengrass.testcommons.testutilities.GGExtension;
 import com.aws.greengrass.util.FileSystemPermission;
+import com.aws.greengrass.util.platforms.UserDecorator;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.ExtendWith;
 
 import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.arrayContaining;
@@ -21,7 +29,9 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -30,6 +40,18 @@ import static org.hamcrest.Matchers.notNullValue;
 class UnixPlatformTest   {
 
     private static String[] command = {"echo", "hello", "world"};
+
+    @BeforeEach
+    void pinClassicSudo() {
+        // The argv assertions below are for classic sudo, whatever sudo the test host has
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.CLASSIC);
+    }
+
+    @AfterEach
+    void resetSudoDetection() {
+        SudoCapabilityDetector.pinCapabilityForTesting(null);
+        System.clearProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY);
+    }
 
     @Test
     void GIVEN_no_user_and_no_group_WHEN_decorate_THEN_do_not_generate_sudo_with_user_and_group() {
@@ -64,6 +86,148 @@ class UnixPlatformTest   {
                         .withUser("foo")
                         .decorate(command),
                 is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "--", "echo", "hello", "world")));
+    }
+
+    @Test
+    void GIVEN_classic_sudo_and_env_names_WHEN_decorate_THEN_argv_is_unchanged() {
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .withGroup("bar")
+                        .withEnvironmentNames(Arrays.asList("SVCUID", "ANSWER"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "-g", "bar", "--", "echo", "hello",
+                        "world")));
+    }
+
+    @Test
+    void GIVEN_unknown_sudo_WHEN_decorate_THEN_legacy_argv() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.UNKNOWN);
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .withEnvironmentNames(Collections.singletonList("SVCUID"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "--", "echo", "hello", "world")));
+    }
+
+    @Test
+    void GIVEN_sudo_rs_without_list_support_WHEN_decorate_THEN_legacy_argv() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITHOUT_LIST);
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .withEnvironmentNames(Collections.singletonList("SVCUID"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "--", "echo", "hello", "world")));
+    }
+
+    @Test
+    void GIVEN_sudo_rs_WHEN_decorate_with_user_and_group_THEN_preserve_env_list_and_no_E() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .withGroup("bar")
+                        .withEnvironmentNames(Arrays.asList("B", "A"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-H", "--preserve-env=A,B", "-u", "foo", "-g", "bar", "--", "echo",
+                        "hello", "world")));
+    }
+
+    @Test
+    void GIVEN_sudo_rs_WHEN_decorate_with_user_only_THEN_no_group_args() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .withEnvironmentNames(Collections.singletonList("SVCUID"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-H", "--preserve-env=SVCUID", "-u", "foo", "--", "echo", "hello",
+                        "world")));
+    }
+
+    @Test
+    void GIVEN_sudo_rs_and_numeric_ids_WHEN_decorate_THEN_hash_prefix() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("100")
+                        .withGroup("200")
+                        .withEnvironmentNames(Collections.singletonList("SVCUID"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-H", "--preserve-env=SVCUID", "-u", "#100", "-g", "#200", "--",
+                        "echo", "hello", "world")));
+    }
+
+    @Test
+    void GIVEN_numeric_ids_WHEN_decorate_twice_THEN_single_hash_prefix() {
+        UserDecorator decorator = new UnixPlatform.SudoDecorator().withUser("100").withGroup("200");
+        decorator.decorate(command);
+        assertThat(decorator.decorate(command),
+                is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "#100", "-g", "#200", "--", "echo", "hello",
+                        "world")));
+        assertThat(decorator.getUser(), is("100"));
+        assertThat(decorator.getGroup(), is("200"));
+    }
+
+    @Test
+    void GIVEN_sudo_rs_and_no_env_names_WHEN_decorate_THEN_no_preserve_env_arg() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-H", "-u", "foo", "--", "echo", "hello", "world")));
+    }
+
+    @Test
+    void GIVEN_sudo_rs_and_names_over_32KiB_WHEN_decorate_THEN_split_into_multiple_preserve_env_args() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        List<String> names = new ArrayList<>();
+        for (int i = 0; i < 3000; i++) {
+            names.add(String.format("COMPONENT_VARIABLE_%05d", i));
+        }
+        String[] argv = new UnixPlatform.SudoDecorator().withUser("foo").withEnvironmentNames(names)
+                .decorate(command);
+
+        List<String> preserveArgs = Arrays.stream(argv).filter(a -> a.startsWith("--preserve-env="))
+                .collect(Collectors.toList());
+        assertThat(preserveArgs.size(), is(greaterThan(1)));
+        List<String> listed = new ArrayList<>();
+        for (String arg : preserveArgs) {
+            assertThat(arg.length(), is(lessThanOrEqualTo(32 * 1024)));
+            listed.addAll(Arrays.asList(arg.substring("--preserve-env=".length()).split(",")));
+        }
+        assertThat(listed, is(names));
+        assertThat(Arrays.asList(argv).subList(0, 3), contains("sudo", "-n", "-H"));
+        assertThat(Arrays.asList(argv).subList(argv.length - 6, argv.length),
+                contains("-u", "foo", "--", "echo", "hello", "world"));
+    }
+
+    @Test
+    void GIVEN_override_all_on_sudo_rs_WHEN_decorate_THEN_legacy_argv() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "all");
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .withEnvironmentNames(Collections.singletonList("SVCUID"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "--", "echo", "hello", "world")));
+    }
+
+    @Test
+    void GIVEN_override_list_on_classic_WHEN_decorate_THEN_preserve_env_list() {
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "LIST");
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .withEnvironmentNames(Collections.singletonList("SVCUID"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-H", "--preserve-env=SVCUID", "-u", "foo", "--", "echo", "hello",
+                        "world")));
+    }
+
+    @Test
+    void GIVEN_current_user_WHEN_decorate_THEN_command_unchanged() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser(System.getProperty("user.name"))
+                        .withEnvironmentNames(Collections.singletonList("SVCUID"))
+                        .decorate(command),
+                is(arrayContaining(command)));
     }
 
     @Test

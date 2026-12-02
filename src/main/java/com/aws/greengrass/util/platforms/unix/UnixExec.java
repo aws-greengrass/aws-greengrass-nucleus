@@ -18,7 +18,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
@@ -36,10 +38,18 @@ public class UnixExec extends Exec {
     }
 
     private final Lock lock = LockFactory.newReentrantLock(this);
+    // Names set on this command with setenv, as opposed to names inherited from the Nucleus process
+    private final Set<String> explicitEnvironmentNames = new HashSet<>();
 
     UnixExec() {
         super();
         environment = new HashMap<>(defaultEnvironment);
+    }
+
+    @Override
+    public Exec setenv(String key, CharSequence value) {
+        explicitEnvironmentNames.add(key);
+        return super.setenv(key, value);
     }
 
     private static void ensurePresent(String... fns) {
@@ -91,9 +101,18 @@ public class UnixExec extends Exec {
             decorated = shellDecorator.decorate(decorated);
         }
         if (userDecorator != null) {
+            userDecorator.withEnvironmentNames(
+                    SudoEnvironment.namesToPreserve(processEnvironment(), explicitEnvironmentNames, logger));
             decorated = userDecorator.decorate(decorated);
         }
         return decorated;
+    }
+
+    // The environment createProcess() gives the process: the Nucleus process environment overlaid with this command's
+    private Map<String, String> processEnvironment() {
+        Map<String, String> env = new HashMap<>(System.getenv());
+        env.putAll(environment);
+        return env;
     }
 
     @Override
