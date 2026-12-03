@@ -101,8 +101,11 @@ public class UnixExec extends Exec {
             decorated = shellDecorator.decorate(decorated);
         }
         if (userDecorator != null) {
+            // The decorator asks for the names only when its command line lists them, so a command that keeps the
+            // environment with -E, or that runs without sudo, neither computes them nor warns about a name that a
+            // list cannot carry
             userDecorator.withEnvironmentNames(
-                    SudoEnvironment.namesToPreserve(processEnvironment(), explicitEnvironmentNames, logger));
+                    () -> SudoEnvironment.namesToPreserve(processEnvironment(), explicitEnvironmentNames, logger));
             decorated = userDecorator.decorate(decorated);
         }
         return decorated;

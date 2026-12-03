@@ -188,8 +188,9 @@ final class SudoEnvironment {
         Set<String> warned = WARNED_NAMES.computeIfAbsent(logger, key -> ConcurrentHashMap.newKeySet());
         if (warned.add(name)) {
             logger.atWarn("sudo-env-name-skipped").kv("name", name.replaceAll("[^\\x20-\\x7E]", "?"))
-                    .log("Not passing this environment variable to the component, because sudo-rs cannot list "
-                            + "a name that is empty or contains a comma, an equals sign or a non-printable character");
+                    .log("Not passing this environment variable to the component, because a sudo --preserve-env "
+                            + "list cannot carry a name that is empty or contains a comma, an equals sign or a "
+                            + "non-printable character");
         }
     }
 }

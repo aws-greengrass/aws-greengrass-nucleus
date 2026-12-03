@@ -817,7 +817,7 @@ public class UnixPlatform extends Platform {
             if (SUDO_CAPABILITY.useEnvironmentNameList()) {
                 ret.add("-H");  // set $HOME
                 // name each env var to pass through, sudo-rs does not support -E
-                ret.addAll(SudoEnvironment.preserveEnvArguments(environmentNames));
+                ret.addAll(SudoEnvironment.preserveEnvArguments(getEnvironmentNames()));
             } else {
                 ret.add("-E");  // pass env vars through
                 ret.add("-H");  // set $HOME
