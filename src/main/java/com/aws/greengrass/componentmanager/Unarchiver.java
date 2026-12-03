@@ -36,6 +36,40 @@ public class Unarchiver {
         }
     }
 
+    /**
+     * Get the number of bytes that unarchiving would write, read from the archive's own index without extracting.
+     * Files that are already extracted with the expected size are skipped by unarchive, so they are not counted.
+     *
+     * @param method        unarchive method
+     * @param toUnarchive   archive file
+     * @param unarchiveInto destination directory
+     * @return number of bytes unarchive would write
+     * @throws IOException if the archive can't be read or an entry's uncompressed size is not recorded
+     */
+    public long getBytesToUnarchive(Unarchive method, File toUnarchive, Path unarchiveInto) throws IOException {
+        long bytesToWrite = 0;
+        if (method == Unarchive.ZIP) {
+            try (ZipFile zipFile = new ZipFile(toUnarchive)) {
+                Enumeration<? extends ZipEntry> entries = zipFile.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry zipEntry = entries.nextElement();
+                    File destinationFile = safeNewZipFile(unarchiveInto.toFile(), zipEntry);
+                    // unzip skips directories and files already extracted with the expected size
+                    boolean willBeWritten = !zipEntry.isDirectory()
+                            && (!destinationFile.exists() || zipEntry.getSize() != destinationFile.length());
+                    // The size check can't be trusted for an entry whose uncompressed size is not recorded
+                    if (willBeWritten && zipEntry.getSize() < 0) {
+                        throw new IOException("Uncompressed size unknown for zip entry: " + zipEntry.getName());
+                    }
+                    if (willBeWritten) {
+                        bytesToWrite += zipEntry.getSize();
+                    }
+                }
+            }
+        }
+        return bytesToWrite;
+    }
+
     static void unzip(File zipFile, File destDir) throws IOException {
         try (ZipFile zf = new ZipFile(zipFile)) {
             Enumeration<? extends ZipEntry> entries = zf.entries();
