@@ -30,6 +30,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -43,6 +44,7 @@ import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.core.Is.is;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -263,6 +265,47 @@ class ArtifactDownloaderTest {
     private ComponentArtifact createTestArtifact(String algorithm, String checksum) throws URISyntaxException {
         return ComponentArtifact.builder().algorithm(algorithm).checksum(checksum)
                 .artifactUri(new URI("s3://eg-artifacts/ComponentWithS3Artifacts-1.0.0/artifact.txt")).build();
+    }
+
+    @Test
+    void GIVEN_thread_interrupted_mid_stream_WHEN_download_THEN_stop_writing(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionUltimateCauseOfType(context, ClosedByInterruptException.class);
+        String content = "Sample artifact content";
+        String checksum = Base64.getEncoder()
+                .encodeToString(MessageDigest.getInstance("SHA-256").digest(content.getBytes()));
+        ComponentArtifact artifact = createTestArtifact("SHA-256", checksum);
+
+        // A stream that ignores interrupts, like the Greengrass repository HTTP body: it returns one byte per read,
+        // and the thread is interrupted during the first read, as cancel(true) on the download task would do.
+        AtomicInteger reads = new AtomicInteger(0);
+        try (InputStream oneBytePerRead = spy(new ByteArrayInputStream(content.getBytes()))) {
+            doAnswer(invocationOnMock -> {
+                int read = oneBytePerRead.read();
+                if (reads.incrementAndGet() == 1) {
+                    Thread.currentThread().interrupt();
+                }
+                if (read == -1) {
+                    return -1;
+                }
+                ((byte[]) invocationOnMock.getArgument(0))[0] = (byte) read;
+                return 1;
+            }).when(oneBytePerRead).read(any());
+
+            MockDownloader downloader =
+                    new MockDownloader(createTestIdentifier(), artifact, artifactDir, content, componentStore);
+            downloader.overridingInputStream = oneBytePerRead;
+
+            // The artifact file is written through an interruptible FileChannel, so the first write after the
+            // interrupt closes the channel and fails the download instead of continuing to write.
+            PackageDownloadException e = assertThrows(PackageDownloadException.class, downloader::download);
+            assertThat(e.getCause(), instanceOf(ClosedByInterruptException.class));
+        } finally {
+            // the interrupted status must not leak to the next test on this thread
+            Thread.interrupted();
+        }
+        assertThat(reads.get(), equalTo(1));
+        assertThat(Files.size(artifactDir.resolve(LOCAL_FILE_NAME)), equalTo(0L));
     }
 
     static class MockDownloader extends ArtifactDownloader {
