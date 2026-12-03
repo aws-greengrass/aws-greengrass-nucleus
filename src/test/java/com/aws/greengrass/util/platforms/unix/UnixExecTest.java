@@ -5,6 +5,9 @@
 
 package com.aws.greengrass.util.platforms.unix;
 
+import com.aws.greengrass.logging.impl.GreengrassLogMessage;
+import com.aws.greengrass.logging.impl.LogManager;
+import com.aws.greengrass.logging.impl.Slf4jLogAdapter;
 import com.aws.greengrass.testcommons.testutilities.GGExtension;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -15,10 +18,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
@@ -93,6 +100,65 @@ class UnixExecTest {
             exec.withExec("echo", "hello");
             exec.setenv("SVCUID", "svcuid-secret-value");
             assertThat(exec.getCommand(), arrayContaining("echo", "hello"));
+        }
+    }
+
+    // Names of the sudo-env-name-skipped warnings logged while the action runs
+    private static List<String> skippedNames(Runnable action) {
+        List<String> names = new CopyOnWriteArrayList<>();
+        Consumer<GreengrassLogMessage> listener = m -> {
+            if ("sudo-env-name-skipped".equals(m.getEventType())) {
+                names.add(m.getContexts().get("name"));
+            }
+        };
+        Slf4jLogAdapter.addGlobalListener(listener);
+        try {
+            action.run();
+        } finally {
+            Slf4jLogAdapter.removeGlobalListener(listener);
+        }
+        return names;
+    }
+
+    @Test
+    void GIVEN_classic_sudo_and_name_a_list_cannot_carry_WHEN_getCommand_THEN_no_skipped_name_warning()
+            throws IOException {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.CLASSIC);
+        try (UnixExec exec = new UnixExec()) {
+            exec.logger(LogManager.getLogger(UnixExecTest.class).createChild());
+            exec.withExec("echo", "hello").withUser("foo");
+            exec.setenv("HAS,COMMA", "comma");
+            assertThat(skippedNames(exec::getCommand), is(empty()));
+        }
+    }
+
+    @Test
+    void GIVEN_current_user_on_sudo_rs_and_name_a_list_cannot_carry_WHEN_getCommand_THEN_no_sudo_and_no_warning()
+            throws IOException {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        try (UnixExec exec = new UnixExec()) {
+            exec.logger(LogManager.getLogger(UnixExecTest.class).createChild());
+            exec.withExec("echo", "hello").withUser(System.getProperty("user.name"));
+            exec.setenv("HAS,COMMA", "comma");
+            assertThat(skippedNames(exec::getCommand), is(empty()));
+            assertThat(exec.getCommand(), arrayContaining("echo", "hello"));
+        }
+    }
+
+    @Test
+    void GIVEN_sudo_rs_and_name_a_list_cannot_carry_WHEN_getCommand_twice_THEN_warned_once() throws IOException {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        try (UnixExec exec = new UnixExec()) {
+            exec.logger(LogManager.getLogger(UnixExecTest.class).createChild());
+            exec.withExec("echo", "hello").withUser("foo");
+            exec.setenv("HAS,COMMA", "comma").setenv("ANSWER", "42");
+            List<String> warned = skippedNames(() -> {
+                exec.getCommand();
+                exec.getCommand();
+            });
+            assertThat(warned, contains("HAS,COMMA"));
+            assertThat(listedNames(exec.getCommand()), hasItem("ANSWER"));
+            assertThat(listedNames(exec.getCommand()), not(hasItem("HAS")));
         }
     }
 }
