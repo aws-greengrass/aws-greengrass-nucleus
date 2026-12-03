@@ -139,6 +139,9 @@ public class MqttClient implements Closeable {
     private final Map<Subscribe, IndividualMqttClient> subscriptions = new ConcurrentHashMap<>();
     private final Map<MqttTopic, IndividualMqttClient> subscriptionTopics = new ConcurrentHashMap<>();
     private final Map<Subscribe, AtomicBoolean> subscribeCancellations = new ConcurrentHashMap<>();
+    // Cloud unsubscribes which have been sent but not yet acknowledged, keyed by topic filter. The future completes
+    // once the unsubscribe has finished and its bookkeeping (removal from subscriptionTopics) is done.
+    private final Map<MqttTopic, CompletableFuture<Void>> pendingUnsubscribes = new ConcurrentHashMap<>();
     private final Set<Integer> activeClientIds = new HashSet<>();
     private final AtomicInteger connectionRoundRobin = new AtomicInteger(0);
     @Getter
@@ -441,6 +444,7 @@ public class MqttClient implements Closeable {
                     IotCoreTopicValidator.Operation.SUBSCRIBE);
 
             IndividualMqttClient connection = null;
+            CompletableFuture<Void> pendingUnsubscribe = null;
             // Use the write scope when identifying the subscriptionTopics that exist
             try (LockScope scope = LockScope.lock(connectionLock.writeLock())) {
                 // TODO: [P41214973] Handle subscriptions with differing QoS (Upgrade 0->1->2)
@@ -454,6 +458,10 @@ public class MqttClient implements Closeable {
                 } else {
                     connection = getConnection(true);
                     subscriptions.put(request, connection);
+                    // If a cloud unsubscribe for this exact topic filter is still in flight, only subscribe once it
+                    // has completed. Otherwise the unsubscribe may be applied after our subscribe and its completion
+                    // would remove the topic from subscriptionTopics.
+                    pendingUnsubscribe = pendingUnsubscribes.get(new MqttTopic(request.getTopic()));
                 }
             }
 
@@ -462,7 +470,9 @@ public class MqttClient implements Closeable {
                 IndividualMqttClient finalConnection = connection;
                 AtomicBoolean cancelled = new AtomicBoolean(false);
                 subscribeCancellations.put(request, cancelled);
-                return connection.connect().thenCompose(ignored -> {
+                CompletableFuture<Void> unsubscribed =
+                        pendingUnsubscribe == null ? CompletableFuture.completedFuture(null) : pendingUnsubscribe;
+                return unsubscribed.thenCompose(ignored -> finalConnection.connect()).thenCompose(ignored -> {
                     if (cancelled.get()) {
                         return CompletableFuture.completedFuture(null);
                     }
@@ -473,12 +483,7 @@ public class MqttClient implements Closeable {
                         if (cancelled.get()) {
                             // Cancelled while in-flight; undo if broker subscribe already completed
                             if (t == null && i != null && i.isSuccessful()) {
-                                finalConnection.unsubscribe(request.getTopic()).whenComplete((r, err) -> {
-                                    if (err != null) {
-                                        logger.atWarn().kv(TOPIC_KEY, request.getTopic())
-                                                .log("Failed to unsubscribe cancelled subscription", err);
-                                    }
-                                });
+                                undoCancelledSubscription(request.getTopic(), finalConnection);
                             }
                             return;
                         }
@@ -543,9 +548,35 @@ public class MqttClient implements Closeable {
         }
     }
 
+    /**
+     * Undo a cloud subscription whose subscriber was removed while the subscribe was in flight. The cloud
+     * subscription is only removed if no other registered subscriber needs it; otherwise it is kept and tracked in
+     * subscriptionTopics so that it is unsubscribed once its last subscriber is gone.
+     * Must be called while holding the connectionLock.
+     */
+    private void undoCancelledSubscription(String topic, IndividualMqttClient connection) {
+        MqttTopic mqttTopic = new MqttTopic(topic);
+        if (subscriptions.keySet().stream().anyMatch(sub -> mqttTopic.isSupersetOf(new MqttTopic(sub.getTopic())))) {
+            logger.atDebug().kv(TOPIC_KEY, topic)
+                    .log("Keeping cancelled subscription because other subscribers still need it");
+            subscriptionTopics.putIfAbsent(mqttTopic, connection);
+            return;
+        }
+        CompletableFuture<Void> unsubscribed = new CompletableFuture<>();
+        pendingUnsubscribes.put(mqttTopic, unsubscribed);
+        connection.unsubscribe(topic).whenComplete((r, err) -> {
+            pendingUnsubscribes.remove(mqttTopic, unsubscribed);
+            unsubscribed.complete(null);
+            if (err != null) {
+                logger.atWarn().kv(TOPIC_KEY, topic).log("Failed to unsubscribe cancelled subscription", err);
+            }
+        });
+    }
+
     private Optional<Map.Entry<MqttTopic, IndividualMqttClient>> findExistingSubscriberForTopic(String topic) {
-        return subscriptionTopics.entrySet().stream().filter(s -> s.getKey().isSupersetOf(new MqttTopic(topic)))
-                .findAny();
+        // Topics which are being unsubscribed from the cloud cannot be reused by new subscribers
+        return subscriptionTopics.entrySet().stream().filter(s -> !pendingUnsubscribes.containsKey(s.getKey()))
+                .filter(s -> s.getKey().isSupersetOf(new MqttTopic(topic))).findAny();
     }
 
     @SuppressFBWarnings("JLM_JSR166_UTILCONCURRENT_MONITORENTER")
@@ -590,8 +621,10 @@ public class MqttClient implements Closeable {
             }
 
             // If we have no remaining subscriptions for a topic, then unsubscribe from it in the cloud
+            // (unless that unsubscribe is already in flight)
             Set<Map.Entry<MqttTopic, IndividualMqttClient>> deadSubscriptionTopics =
-                    subscriptionTopics.entrySet().stream().filter(s -> subscriptions.keySet().stream()
+                    subscriptionTopics.entrySet().stream().filter(s -> !pendingUnsubscribes.containsKey(s.getKey()))
+                            .filter(s -> subscriptions.keySet().stream()
                                     .noneMatch(sub -> s.getKey().isSupersetOf(new MqttTopic(sub.getTopic()))))
                             .collect(Collectors.toSet());
 
@@ -600,6 +633,10 @@ public class MqttClient implements Closeable {
             } else {
                 LinkedList<CompletableFuture<UnsubscribeResponse>> futs = new LinkedList<>();
                 for (Map.Entry<MqttTopic, IndividualMqttClient> sub : deadSubscriptionTopics) {
+                    // Register the pending unsubscribe before sending it, so that a subscribe for the same topic
+                    // which arrives before the UNSUBACK does not reuse the cloud subscription being removed.
+                    CompletableFuture<Void> unsubscribed = new CompletableFuture<>();
+                    pendingUnsubscribes.put(sub.getKey(), unsubscribed);
                     futs.add(sub.getValue().unsubscribe(sub.getKey().getTopic()).whenComplete((i, t) -> {
                         if (t == null) {
                             try (LockScope scope = LockScope.lock(connectionLock.writeLock())) {
@@ -623,6 +660,9 @@ public class MqttClient implements Closeable {
                         } else {
                             logger.atError().kv(TOPIC_KEY, sub.getKey().getTopic()).log("Error unsubscribing", t);
                         }
+                        // Release subscribes for this topic which were waiting for the unsubscribe to finish
+                        pendingUnsubscribes.remove(sub.getKey(), unsubscribed);
+                        unsubscribed.complete(null);
                     }));
                 }
                 return CompletableFuture.allOf(futs.toArray(new CompletableFuture[0]));
