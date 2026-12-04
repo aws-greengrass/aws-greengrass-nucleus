@@ -638,13 +638,21 @@ public class KernelLifecycle {
      * @param timeoutSeconds Timeout in seconds
      */
     public void softShutdown(int timeoutSeconds) {
-        kernel.getContext().waitForPublishQueueToClear();
-        logger.atDebug(SYSTEM_SHUTDOWN_EVENT).log("Start soft shutdown");
-        stopAllServices(timeoutSeconds);
-        logger.atDebug(SYSTEM_SHUTDOWN_EVENT).log("Closing transaction log");
-        close(tlog);
-        // Update effective config with our last known state
-        kernel.writeEffectiveConfig();
+        // Clear a pending interrupt so services stop gracefully and config is written; restored in finally.
+        boolean interrupted = Thread.interrupted();
+        try {
+            kernel.getContext().waitForPublishQueueToClear();
+            logger.atDebug(SYSTEM_SHUTDOWN_EVENT).log("Start soft shutdown");
+            stopAllServices(timeoutSeconds);
+            logger.atDebug(SYSTEM_SHUTDOWN_EVENT).log("Closing transaction log");
+            close(tlog);
+            // Update effective config with our last known state
+            kernel.writeEffectiveConfig();
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     public void shutdown() {
@@ -676,6 +684,7 @@ public class KernelLifecycle {
             logger.info("Shutdown already initiated, returning...");
             return;
         }
+        boolean selfInterrupted = Thread.interrupted();
         try {
             logger.atInfo().setEventType(SYSTEM_SHUTDOWN_EVENT).addKeyValue("main", getMain()).log();
             softShutdown(timeoutSeconds);
@@ -688,6 +697,8 @@ public class KernelLifecycle {
                 scheduledExecutorService.shutdownNow();
                 logger.atInfo().setEventType("executor-service-shutdown-initiated").log();
             });
+            // shutdownNow() interrupts this thread when shutdown runs on the executor; clear it so cleanup completes.
+            selfInterrupted |= Thread.interrupted();
             logger.atInfo().log("Waiting for executors to shutdown");
             // when kernel shuts down due to external signal, give some time for executor service to stop so that
             // threads are interrupted correctly
@@ -708,11 +719,18 @@ public class KernelLifecycle {
             logger.atInfo("context-shutdown-complete").log();
         } catch (Throwable ex) {
             logger.atError("system-shutdown-error", ex).log();
-        }
-        // Stop all the contexts for the loggers.
-        LogConfig.getRootLogConfig().closeContext();
-        for (LogConfig logConfig : LogManager.getLogConfigurations().values()) {
-            logConfig.closeContext();
+        } finally {
+            try {
+                // Stop all the contexts for the loggers.
+                LogConfig.getRootLogConfig().closeContext();
+                for (LogConfig logConfig : LogManager.getLogConfigurations().values()) {
+                    logConfig.closeContext();
+                }
+            } finally {
+                if (selfInterrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 
