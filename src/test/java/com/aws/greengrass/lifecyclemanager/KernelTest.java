@@ -64,6 +64,7 @@ import static com.aws.greengrass.deployment.DeviceConfiguration.DEFAULT_NUCLEUS_
 import static com.aws.greengrass.deployment.bootstrap.BootstrapSuccessCode.NO_OP;
 import static com.aws.greengrass.deployment.bootstrap.BootstrapSuccessCode.REQUEST_REBOOT;
 import static com.aws.greengrass.deployment.bootstrap.BootstrapSuccessCode.REQUEST_RESTART;
+import static com.aws.greengrass.deployment.model.Deployment.DeploymentStage.DEFAULT;
 import static com.aws.greengrass.deployment.model.Deployment.DeploymentStage.BOOTSTRAP;
 import static com.aws.greengrass.deployment.model.Deployment.DeploymentStage.KERNEL_ACTIVATION;
 import static com.aws.greengrass.deployment.model.Deployment.DeploymentStage.KERNEL_ROLLBACK;
@@ -77,6 +78,7 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -86,15 +88,18 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@SuppressWarnings({"PMD.CouplingBetweenObjects", "PMD.ExcessiveClassLength"})
 @ExtendWith({GGExtension.class, MockitoExtension.class})
 class KernelTest {
     private static final String EXPECTED_CONFIG_OUTPUT =
@@ -375,6 +380,116 @@ class KernelTest {
         assertEquals("1.0.0", rootPackageNameAndVersion.get("service1"));
         assertEquals("1.1.0", rootPackageNameAndVersion.get("service2"));
 
+    }
+
+    @Test
+    void GIVEN_explicit_config_WHEN_interrupted_deployment_is_exhausted_THEN_explicit_config_suppresses_restore()
+            throws Exception {
+        DeploymentDirectoryManager deploymentDirectoryManager = mock(DeploymentDirectoryManager.class);
+        KernelCommandLine kernelCommandLine = mock(KernelCommandLine.class);
+        doReturn(tempFile.toString()).when(kernelCommandLine).getProvidedConfigPathName();
+        KernelLifecycle kernelLifecycle = wireDefaultStage(deploymentDirectoryManager, kernelCommandLine);
+
+        kernel.parseArgs();
+
+        verify(deploymentDirectoryManager, never()).assessUnfinishedDeploymentAtLaunch();
+        verify(kernelLifecycle).initConfigAndTlog();
+        verify(kernelLifecycle, never()).initConfigAndTlog(anyString());
+    }
+
+    @Test
+    void GIVEN_initial_config_WHEN_interrupted_deployment_is_exhausted_THEN_initial_config_suppresses_restore()
+            throws Exception {
+        DeploymentDirectoryManager deploymentDirectoryManager = mock(DeploymentDirectoryManager.class);
+        KernelCommandLine kernelCommandLine = mock(KernelCommandLine.class);
+        doReturn(tempFile.toString()).when(kernelCommandLine).getProvidedInitialConfigPath();
+        KernelLifecycle kernelLifecycle = wireDefaultStage(deploymentDirectoryManager, kernelCommandLine);
+
+        kernel.parseArgs();
+
+        verify(deploymentDirectoryManager, never()).assessUnfinishedDeploymentAtLaunch();
+        verify(kernelLifecycle).initConfigAndTlog();
+        verify(kernelLifecycle, never()).initConfigAndTlog(anyString());
+    }
+
+    @Test
+    void GIVEN_restoring_interrupted_deployment_fails_WHEN_args_parsed_THEN_boot_config_on_disk(
+            ExtensionContext context) throws Exception {
+        RuntimeException restoreFailure = new RuntimeException("restore failed");
+        ignoreExceptionOfType(context, RuntimeException.class);
+        DeploymentDirectoryManager deploymentDirectoryManager = mock(DeploymentDirectoryManager.class);
+        doReturn(mockFile).when(deploymentDirectoryManager).assessUnfinishedDeploymentAtLaunch();
+        KernelCommandLine kernelCommandLine = mock(KernelCommandLine.class);
+        KernelLifecycle kernelLifecycle = wireDefaultStage(deploymentDirectoryManager, kernelCommandLine);
+        kernel.getNucleusPaths().setRootPath(tempRootDir);
+        Path configDir = tempRootDir.resolve("config");
+        kernel.getNucleusPaths().setConfigPath(configDir);
+        Files.createDirectories(configDir);
+        Path configTlog = configDir.resolve(Kernel.DEFAULT_CONFIG_TLOG_FILE);
+        Path restoreBackup = configDir.resolve(Kernel.DEFAULT_CONFIG_TLOG_FILE + ".pre-interrupted-restore");
+        byte[] originalTlog = "original config".getBytes(StandardCharsets.UTF_8);
+        Files.write(configTlog, originalTlog);
+        doAnswer(invocation -> {
+            Files.write(configTlog, "partial snapshot config".getBytes(StandardCharsets.UTF_8));
+            kernel.getConfig().lookup("snapshotOnly").withValue("partial");
+            throw restoreFailure;
+        }).when(kernelLifecycle).initConfigAndTlog(mockFile.toString());
+        doAnswer(invocation -> {
+            assertArrayEquals(originalTlog, Files.readAllBytes(configTlog));
+            return null;
+        }).when(kernelLifecycle).initConfigAndTlog();
+
+        kernel.parseArgs();
+
+        assertNull(kernel.getConfig().find("snapshotOnly"));
+        assertArrayEquals(originalTlog, Files.readAllBytes(configTlog));
+        assertFalse(Files.exists(restoreBackup));
+
+        verify(kernelLifecycle).initConfigAndTlog(mockFile.toString());
+        verify(kernelLifecycle).initConfigAndTlog();
+        verify(deploymentDirectoryManager).recordLaunchRestoreFailed();
+        verify(kernelCommandLine).setProvidedConfigPathName(null);
+    }
+
+    @Test
+    void GIVEN_interrupted_restore_selected_WHEN_tlog_backup_fails_THEN_keep_valid_baseline(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, IOException.class);
+        kernel = spy(kernel);
+        DeploymentDirectoryManager deploymentDirectoryManager = mock(DeploymentDirectoryManager.class);
+        doReturn(mockFile).when(deploymentDirectoryManager).assessUnfinishedDeploymentAtLaunch();
+        KernelCommandLine kernelCommandLine = mock(KernelCommandLine.class);
+        KernelLifecycle kernelLifecycle = wireDefaultStage(deploymentDirectoryManager, kernelCommandLine);
+        Path configDir = tempRootDir.resolve("config");
+        kernel.getNucleusPaths().setRootPath(tempRootDir);
+        kernel.getNucleusPaths().setConfigPath(configDir);
+        Files.createDirectories(configDir);
+        Path configTlog = configDir.resolve(Kernel.DEFAULT_CONFIG_TLOG_FILE);
+        Files.write(configTlog, "original config".getBytes(StandardCharsets.UTF_8));
+        doThrow(new IOException("backup failed")).when(kernel)
+                .backupConfigTlogForInterruptedRestore(any(Path.class), any(Path.class));
+
+        kernel.parseArgs();
+
+        verify(deploymentDirectoryManager).recordLaunchRestoreNotAttempted();
+        verify(deploymentDirectoryManager, never()).recordLaunchRestoreFailed();
+        verify(deploymentDirectoryManager, never()).recordLaunchRestoreSucceeded();
+        verify(kernelLifecycle).initConfigAndTlog();
+        verify(kernelLifecycle, never()).initConfigAndTlog(anyString());
+    }
+
+    @Test
+    void GIVEN_interrupted_local_deployment_below_limit_WHEN_kernel_launches_THEN_requeue_it() throws Exception {
+        Deployment local = new Deployment("{}", Deployment.DeploymentType.LOCAL, "local-id");
+        DeploymentDirectoryManager deploymentDirectoryManager = mock(DeploymentDirectoryManager.class);
+        doReturn(local).when(deploymentDirectoryManager).takeDeploymentToRequeueAtLaunch();
+        KernelCommandLine kernelCommandLine = mock(KernelCommandLine.class);
+        wireDefaultStage(deploymentDirectoryManager, kernelCommandLine);
+
+        kernel.parseArgs().launch();
+
+        assertEquals(local, kernel.getContext().get(DeploymentQueue.class).poll());
+        verify(deploymentDirectoryManager).takeDeploymentToRequeueAtLaunch();
     }
 
     @SuppressWarnings("PMD.AvoidCatchingGenericException")
@@ -886,6 +1001,20 @@ class KernelTest {
         // Assert
         assertTrue(result.isEmpty());
     }
+    private KernelLifecycle wireDefaultStage(DeploymentDirectoryManager deploymentDirectoryManager,
+                                             KernelCommandLine kernelCommandLine) {
+        KernelLifecycle kernelLifecycle = mock(KernelLifecycle.class);
+        kernel.setKernelLifecycle(kernelLifecycle);
+        KernelAlternatives kernelAlternatives = mock(KernelAlternatives.class);
+        doReturn(DEFAULT).when(kernelAlternatives).determineDeploymentStage(any(), any());
+        doReturn(tempFile).when(kernelAlternatives).getLaunchParamsPath();
+        kernel.getContext().put(KernelAlternatives.class, kernelAlternatives);
+        doReturn(deploymentDirectoryManager).when(kernelCommandLine).getDeploymentDirectoryManager();
+        doReturn(mock(BootstrapManager.class)).when(kernelCommandLine).getBootstrapManager();
+        kernel.setKernelCommandLine(kernelCommandLine);
+        return kernelLifecycle;
+    }
+
     static class TestClass extends GreengrassService {
         public TestClass(Topics topics) {
             super(topics);
