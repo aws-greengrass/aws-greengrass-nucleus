@@ -495,8 +495,22 @@ public class ComponentManager implements InjectionActions {
      * @param currentDeploymentVersions map of component names to their versions in the last tried deployment
      */
     public void cleanupStaleVersions(final boolean isDeploymentAborted, Map<String, String> currentDeploymentVersions) {
+        cleanupStaleVersions(isDeploymentAborted, currentDeploymentVersions, Collections.emptyMap());
+    }
+
+    /**
+     * Delete stale versions from local store with deployment context, keeping the versions the deployment's rollback
+     * snapshot names while the deployment has not succeeded. It's best effort and all the errors are logged.
+     *
+     * @param isDeploymentAborted       the result of the deployment, true of deployment is abnormal and aborted
+     * @param currentDeploymentVersions map of component names to their versions in the last tried deployment
+     * @param rollbackBaselineVersions  versions, by component, that the device may still be returned to
+     */
+    public void cleanupStaleVersions(final boolean isDeploymentAborted, Map<String, String> currentDeploymentVersions,
+                                     Map<String, Set<String>> rollbackBaselineVersions) {
         logger.atDebug("cleanup-stale-versions-start").log();
-        Map<String, Set<String>> versionsToKeep = getVersionsToKeep(isDeploymentAborted, currentDeploymentVersions);
+        Map<String, Set<String>> versionsToKeep = getVersionsToKeep(isDeploymentAborted, currentDeploymentVersions,
+                rollbackBaselineVersions);
         Map<String, Set<String>> versionsToRemove = componentStore.listAvailableComponentVersions();
         boolean interrupted = false;
         // remove all local versions that does not exist in versionsToKeep
@@ -553,6 +567,21 @@ public class ComponentManager implements InjectionActions {
      */
     public Map<String, Set<String>> getVersionsToKeep(final boolean isDeploymentAborted,
                                                       Map<String, String> currentDeploymentVersions) {
+        return getVersionsToKeep(isDeploymentAborted, currentDeploymentVersions, Collections.emptyMap());
+    }
+
+    /**
+     * Query service config to obtain non-stale versions of components which should not be cleaned up, plus the
+     * versions a not-yet-successful deployment's rollback snapshot names.
+     *
+     * @param isDeploymentAborted       the result of the deployment, true of deployment is abnormal and aborted
+     * @param currentDeploymentVersions map of component names to their versions in the last tried deployment
+     * @param rollbackBaselineVersions  versions, by component, that the device may still be returned to
+     * @return mapping from component name string to collection of non-stale version strings
+     */
+    public Map<String, Set<String>> getVersionsToKeep(final boolean isDeploymentAborted,
+                                                      Map<String, String> currentDeploymentVersions,
+                                                      Map<String, Set<String>> rollbackBaselineVersions) {
         Map<String, Set<String>> result = new HashMap<>();
         for (GreengrassService service : kernel.orderedDependencies()) {
             Set<String> nonStaleVersions = new HashSet<>();
@@ -582,6 +611,15 @@ public class ComponentManager implements InjectionActions {
                         .kv("CurrentVersions", currentVersion)
                         .log("Current component version: ", componentName, currentVersion);
             }
+        }
+        // Until a deployment succeeds, what its rollback snapshot names is what the device may be returned to, even
+        // when live configuration no longer names those versions.
+        if (isDeploymentAborted && rollbackBaselineVersions != null) {
+            rollbackBaselineVersions.forEach((componentName, versions) -> {
+                result.computeIfAbsent(componentName, k -> new HashSet<>()).addAll(versions);
+                logger.atDebug().kv("ComponentName", componentName).kv("RollbackBaselineVersions", versions)
+                        .log("Keeping the versions the rollback snapshot names");
+            });
         }
         return result;
     }

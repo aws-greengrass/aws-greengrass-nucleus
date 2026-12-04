@@ -29,6 +29,7 @@ import com.aws.greengrass.deployment.exceptions.DeploymentRejectedException;
 import com.aws.greengrass.deployment.exceptions.InvalidRequestException;
 import com.aws.greengrass.deployment.exceptions.MissingRequiredCapabilitiesException;
 import com.aws.greengrass.deployment.model.Deployment;
+import com.aws.greengrass.deployment.model.Deployment.TerminalOutcome;
 import com.aws.greengrass.deployment.model.DeploymentDocument;
 import com.aws.greengrass.deployment.model.DeploymentResult;
 import com.aws.greengrass.deployment.model.DeploymentResult.DeploymentStatus;
@@ -57,6 +58,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -83,9 +85,13 @@ import static com.aws.greengrass.deployment.converter.DeploymentDocumentConverte
 import static com.aws.greengrass.deployment.converter.DeploymentDocumentConverter.THING_GROUP_RESOURCE_NAME_PREFIX;
 import static com.aws.greengrass.deployment.model.Deployment.DeploymentStage.DEFAULT;
 import static com.aws.greengrass.deployment.model.Deployment.DeploymentType;
+import static com.aws.greengrass.deployment.model.DeploymentResult.DeploymentStatus.FAILED_NO_STATE_CHANGE;
+import static com.aws.greengrass.deployment.model.DeploymentResult.DeploymentStatus.FAILED_ROLLBACK_COMPLETE;
 import static com.aws.greengrass.deployment.model.DeploymentResult.DeploymentStatus.FAILED_ROLLBACK_NOT_REQUESTED;
+import static com.aws.greengrass.deployment.model.DeploymentResult.DeploymentStatus.FAILED_UNABLE_TO_ROLLBACK;
 
 @ImplementsService(name = DeploymentService.DEPLOYMENT_SERVICE_TOPICS, autostart = true)
+@SuppressWarnings("PMD.ExcessiveClassLength")
 public class DeploymentService extends GreengrassService {
 
     public static final String DEPLOYMENT_SERVICE_TOPICS = "DeploymentService";
@@ -212,6 +218,8 @@ public class DeploymentService extends GreengrassService {
             deploymentQueueTopic.remove();
         }
 
+        reportDeploymentAbandonedAtLaunch();
+
         while (!receivedShutdown.get()) {
             if (currentDeploymentTaskMetadata != null && currentDeploymentTaskMetadata.getDeploymentResultFuture()
                     .isDone()) {
@@ -331,6 +339,7 @@ public class DeploymentService extends GreengrassService {
         String configurationArn = currentDeploymentTaskMetadata.getConfigurationArn();
         DeploymentType type = currentDeploymentTaskMetadata.getDeploymentType();
         List<String> rootPackages = currentDeploymentTaskMetadata.getRootPackages();
+        Deployment currentDeployment = currentDeploymentTaskMetadata.getDeployment();
         try {
             // No timeout is set here. Detection of error is delegated to downstream components like
             // dependency resolver, package downloader, kernel which will have more visibility
@@ -344,9 +353,6 @@ public class DeploymentService extends GreengrassService {
                     //Add the root packages of successful deployment to the configuration
                     persistGroupToRootComponents(currentDeploymentTaskMetadata.getDeploymentDocument());
 
-                    deploymentStatusKeeper.persistAndPublishDeploymentStatus(deploymentId, ggDeploymentId,
-                            configurationArn, type, JobStatus.SUCCEEDED.toString(), statusDetails, rootPackages);
-
                     if (currentDeploymentTaskMetadata.getDeploymentTask() instanceof KernelUpdateDeploymentTask) {
                         try {
                             kernel.getContext().get(KernelAlternatives.class).activationSucceeds();
@@ -354,7 +360,13 @@ public class DeploymentService extends GreengrassService {
                             logger.atError().log("Failed to reset Nucleus activate directory", e);
                         }
                     }
+                    // The ongoing link is what marks live configuration as unverified, so it is cleared before the
+                    // terminal status goes out: a crash in between leaves a deployment the cloud delivers again to
+                    // a device whose configuration is verified, which is harmless, rather than a reported terminal
+                    // status over configuration the next launch would still treat as unverified.
                     deploymentDirectoryManager.persistLastSuccessfulDeployment();
+                    deploymentStatusKeeper.persistAndPublishDeploymentStatus(deploymentId, ggDeploymentId,
+                            configurationArn, type, JobStatus.SUCCEEDED.toString(), statusDetails, rootPackages);
                 } else if (DeploymentStatus.REJECTED.equals(deploymentStatus)) {
                     if (result.getFailureCause() != null) {
                         updateStatusDetailsFromException(statusDetails, result.getFailureCause(),
@@ -385,8 +397,6 @@ public class DeploymentService extends GreengrassService {
                         // and now the components deployed for the current group are not the same as before deployment
                         persistGroupToRootComponents(currentDeploymentTaskMetadata.getDeploymentDocument());
                     }
-                    deploymentStatusKeeper.persistAndPublishDeploymentStatus(deploymentId, ggDeploymentId,
-                            configurationArn, type, JobStatus.FAILED.toString(), statusDetails, rootPackages);
 
                     if (currentDeploymentTaskMetadata.getDeploymentTask() instanceof KernelUpdateDeploymentTask) {
                         try {
@@ -395,7 +405,35 @@ public class DeploymentService extends GreengrassService {
                             logger.atError().log("Failed to reset Nucleus rollback directory", e);
                         }
                     }
-                    deploymentDirectoryManager.persistLastFailedDeployment();
+                    boolean currentOwnsOngoing = deploymentDirectoryManager
+                            .ongoingDeploymentMatches(currentDeployment);
+                    boolean failedOverUnverifiedConfig = FAILED_NO_STATE_CHANGE.equals(result.getDeploymentStatus())
+                            && deploymentDirectoryManager
+                            .ongoingDeploymentHasAppliedUnverifiedConfig(currentDeployment);
+                    if (failedOverUnverifiedConfig
+                            && deploymentDirectoryManager.ongoingDeploymentRollsBackOnFailure(currentDeployment)) {
+                        Future<DeploymentResult> rollbackFuture = executorService.submit(() -> deploymentConfigMerger
+                                .rollbackCarriedSnapshot(currentDeployment, result.getFailureCause()));
+                        currentDeploymentTaskMetadata.setDeploymentResultFuture(rollbackFuture);
+                        return;
+                    } else if (failedOverUnverifiedConfig) {
+                        // The previous attempt's changes remain live, but this deployment's effective policy does not
+                        // request rollback. Keep the baseline for a correcting deployment and mark this record terminal
+                        // so it is never requeued after the FAILED status is published.
+                        statusDetails.put(DEPLOYMENT_DETAILED_STATUS_KEY, FAILED_UNABLE_TO_ROLLBACK.name());
+                        markOngoingTerminalOutcome(ggDeploymentId, TerminalOutcome.FAILED_UNVERIFIED);
+                        logger.atWarn().kv(DEPLOYMENT_ID_LOG_KEY_NAME, deploymentId)
+                                .log("Deployment failed before it could return the device to a verified "
+                                        + "configuration; keeping the rollback baseline for the next deployment");
+                    } else if (FAILED_UNABLE_TO_ROLLBACK.equals(result.getDeploymentStatus())
+                            && currentOwnsOngoing && deploymentDirectoryManager
+                            .ongoingDeploymentHasAppliedUnverifiedConfig(currentDeployment)) {
+                        markOngoingTerminalOutcome(ggDeploymentId, TerminalOutcome.FAILED_UNVERIFIED);
+                    } else if (currentOwnsOngoing) {
+                        deploymentDirectoryManager.persistLastFailedDeployment();
+                    }
+                    deploymentStatusKeeper.persistAndPublishDeploymentStatus(deploymentId, ggDeploymentId,
+                            configurationArn, type, JobStatus.FAILED.toString(), statusDetails, rootPackages);
                 }
             }
         } catch (ExecutionException e) {
@@ -413,9 +451,9 @@ public class DeploymentService extends GreengrassService {
                         .kv(DEPLOYMENT_ERROR_STACK_KEY, statusDetails.get(DEPLOYMENT_ERROR_STACK_KEY))
                         .kv(DEPLOYMENT_ERROR_TYPES_KEY, statusDetails.get(DEPLOYMENT_ERROR_TYPES_KEY)).setCause(t)
                         .log("Deployment task throws unknown exception");
+                deploymentDirectoryManager.persistLastFailedDeployment();
                 deploymentStatusKeeper.persistAndPublishDeploymentStatus(deploymentId, ggDeploymentId, configurationArn,
                         type, JobStatus.FAILED.toString(), statusDetails, rootPackages);
-                deploymentDirectoryManager.persistLastFailedDeployment();
             }
         } catch (CancellationException e) {
             logger.atInfo().kv(DEPLOYMENT_ID_LOG_KEY_NAME, currentDeploymentTaskMetadata.getDeploymentId())
@@ -512,11 +550,24 @@ public class DeploymentService extends GreengrassService {
                 logger.atInfo().log("Deployment already finished processing or cannot be cancelled");
             } else {
                 DeploymentTask deploymentTask = currentDeploymentTaskMetadata.getDeploymentTask();
-                if (deploymentTask instanceof  DefaultDeploymentTask) {
+                if (deploymentTask instanceof DefaultDeploymentTask) {
                     DefaultDeploymentTask defaultDeploymentTask = (DefaultDeploymentTask) deploymentTask;
                     context.get(UpdateSystemPolicyService.class)
                             .discardPendingUpdateAction(defaultDeploymentTask.getDeployment()
                                     .getGreengrassDeploymentId());
+                    try {
+                        TerminalOutcome durableOutcome = deploymentDirectoryManager
+                                .markOngoingDeploymentTerminalIfCurrent(defaultDeploymentTask.getDeployment(),
+                                        TerminalOutcome.CANCELED);
+                        if (TerminalOutcome.SUCCESSFUL.equals(durableOutcome)) {
+                            logger.atInfo().kv(DEPLOYMENT_ID_LOG_KEY_NAME,
+                                            currentDeploymentTaskMetadata.getDeploymentId())
+                                    .log("Deployment activation already succeeded; ignoring cancellation");
+                            return;
+                        }
+                    } catch (IOException e) {
+                        logger.atError().setCause(e).log("Unable to record deployment cancellation");
+                    }
                 }
                 logger.atWarn().kv(DEPLOYMENT_ID_LOG_KEY_NAME, currentDeploymentTaskMetadata.getDeploymentId())
                         .kv(GG_DEPLOYMENT_ID_LOG_KEY_NAME,
@@ -541,7 +592,7 @@ public class DeploymentService extends GreengrassService {
         }
     }
 
-    private void createNewDeployment(Deployment deployment) {
+    void createNewDeployment(Deployment deployment) {
         logger.atInfo().kv(DEPLOYMENT_ID_LOG_KEY_NAME, deployment.getId())
                 .kv(GG_DEPLOYMENT_ID_LOG_KEY_NAME, deployment.getGreengrassDeploymentId())
                 .kv("DeploymentType", deployment.getDeploymentType().toString())
@@ -562,6 +613,17 @@ public class DeploymentService extends GreengrassService {
         }
         if (deploymentTask == null) {
             return;
+        }
+
+        if (shouldCheckTerminalDeployment(deployment)) {
+            Deployment terminalDeployment = deploymentDirectoryManager.findTerminalDeployment(deployment);
+            if (terminalDeployment != null) {
+                logger.atInfo().kv(GG_DEPLOYMENT_ID_LOG_KEY_NAME, deployment.getGreengrassDeploymentId())
+                        .kv("terminalOutcome", terminalDeployment.getTerminalOutcome())
+                        .log("Re-publishing terminal deployment instead of applying it again");
+                reportTerminalDeployment(terminalDeployment);
+                return;
+            }
         }
 
         /*
@@ -603,6 +665,7 @@ public class DeploymentService extends GreengrassService {
             try {
                 context.get(KernelAlternatives.class).cleanupLaunchDirectoryLinks();
                 deploymentDirectoryManager.createNewDeploymentDirectory(deployment.getGreengrassDeploymentId());
+                reportTerminalDeployment(deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch());
                 deploymentDirectoryManager.writeDeploymentMetadata(deployment);
             } catch (IOException ioException) {
                 logger.atError().log("Unable to create deployment directory", ioException);
@@ -648,6 +711,10 @@ public class DeploymentService extends GreengrassService {
         Future<DeploymentResult> process = executorService.submit(deploymentTask);
         currentDeploymentTaskMetadata.setDeploymentResultFuture(process);
         logger.atInfo().kv("deployment", deployment.getId()).log("Started deployment execution");
+    }
+
+    boolean shouldCheckTerminalDeployment(Deployment deployment) {
+        return DEFAULT.equals(deployment.getDeploymentStage());
     }
 
     /*
@@ -719,7 +786,7 @@ public class DeploymentService extends GreengrassService {
 
     private void updateDeploymentResultAsFailed(Deployment deployment, DeploymentTask deploymentTask,
                                                 boolean completeExceptionally, Throwable e) {
-        DeploymentResult result = new DeploymentResult(DeploymentStatus.FAILED_NO_STATE_CHANGE, e);
+        DeploymentResult result = new DeploymentResult(FAILED_NO_STATE_CHANGE, e);
         CompletableFuture<DeploymentResult> process;
         if (completeExceptionally) {
             process = new CompletableFuture<>();
@@ -729,6 +796,100 @@ public class DeploymentService extends GreengrassService {
         }
         currentDeploymentTaskMetadata =
                 new DeploymentTaskMetadata(deployment, deploymentTask, process, new AtomicInteger(1));
+    }
+
+    /**
+     * Report a durable terminal deployment found at launch. The same method handles a cloud re-delivery that races
+     * the original terminal update, making terminal reporting idempotent without reapplying the deployment.
+     */
+    private void reportDeploymentAbandonedAtLaunch() {
+        reportTerminalDeployment(deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch());
+    }
+
+    private void reportTerminalDeployment(Deployment deployment) {
+        if (deployment == null || deployment.getTerminalOutcome() == null) {
+            return;
+        }
+        TerminalOutcome outcome = deployment.getTerminalOutcome();
+        if (TerminalOutcome.SUCCESSFUL.equals(outcome)) {
+            Map<String, Object> statusDetails = new HashMap<>();
+            statusDetails.put(DEPLOYMENT_DETAILED_STATUS_KEY, DeploymentStatus.SUCCESSFUL.name());
+            if (deployment.getDeploymentDocumentObj() != null) {
+                persistGroupToRootComponents(deployment.getDeploymentDocumentObj());
+            }
+            deploymentDirectoryManager.settleTerminalDeployment(deployment);
+            deploymentStatusKeeper.persistAndPublishDeploymentStatus(deployment.getId(),
+                    deployment.getGreengrassDeploymentId(), deployment.getConfigurationArn(),
+                    deployment.getDeploymentType(), JobStatus.SUCCEEDED.toString(), statusDetails,
+                    deployment.getDeploymentDocumentObj() == null ? Collections.emptyList()
+                            : deployment.getDeploymentDocumentObj().getRootPackages());
+            return;
+        }
+        if (TerminalOutcome.CANCELED.equals(outcome)) {
+            if (DeploymentType.SHADOW.equals(deployment.getDeploymentType())
+                    || DeploymentType.LOCAL.equals(deployment.getDeploymentType())) {
+                deploymentStatusKeeper.persistAndPublishDeploymentStatus(deployment.getId(),
+                        deployment.getGreengrassDeploymentId(), deployment.getConfigurationArn(),
+                        deployment.getDeploymentType(), JobStatus.CANCELED.toString(), new HashMap<>(),
+                        deployment.getDeploymentDocumentObj() == null ? Collections.emptyList()
+                                : deployment.getDeploymentDocumentObj().getRootPackages());
+            }
+            return;
+        }
+
+        String message;
+        DeploymentStatus detailedStatus;
+        switch (outcome) {
+            case INTERRUPTED_RESTORED:
+                message = "The deployment was interrupted on every allowed attempt. The device has been restored "
+                        + "to the configuration from before the deployment";
+                detailedStatus = FAILED_ROLLBACK_COMPLETE;
+                break;
+            case INTERRUPTED_ROLLBACK_NOT_REQUESTED:
+                message = "The deployment was interrupted on every allowed attempt and does not roll back on "
+                        + "failure. The device keeps the configuration it applied";
+                detailedStatus = FAILED_ROLLBACK_NOT_REQUESTED;
+                break;
+            case FAILED_UNVERIFIED:
+                message = "The deployment failed before it could return the device to verified configuration. The "
+                        + "rollback baseline is being kept for a correcting deployment";
+                detailedStatus = FAILED_UNABLE_TO_ROLLBACK;
+                break;
+            case INTERRUPTED_UNABLE_TO_ROLLBACK:
+            default:
+                message = "The deployment was interrupted on every allowed attempt, but the device could not be "
+                        + "restored to the configuration from before the deployment";
+                detailedStatus = FAILED_UNABLE_TO_ROLLBACK;
+                break;
+        }
+
+        DeploymentException cause = new DeploymentException(message, DeploymentErrorCode.DEPLOYMENT_INTERRUPTED);
+        Map<String, Object> statusDetails = new HashMap<>();
+        statusDetails.put(DEPLOYMENT_DETAILED_STATUS_KEY, detailedStatus.name());
+        updateStatusDetailsFromException(statusDetails, cause, deployment.getDeploymentType());
+        logger.atWarn().kv(DEPLOYMENT_ID_LOG_KEY_NAME, deployment.getId())
+                .kv(GG_DEPLOYMENT_ID_LOG_KEY_NAME, deployment.getGreengrassDeploymentId())
+                .kv("attempts", deployment.getProcessingAttempts()).kv("terminalOutcome", outcome)
+                .log("Reporting durable terminal deployment outcome");
+        if (TerminalOutcome.INTERRUPTED_ROLLBACK_NOT_REQUESTED.equals(outcome)
+                && deployment.getDeploymentDocumentObj() != null) {
+            persistGroupToRootComponents(deployment.getDeploymentDocumentObj());
+        }
+        deploymentDirectoryManager.settleTerminalDeployment(deployment);
+        deploymentStatusKeeper.persistAndPublishDeploymentStatus(deployment.getId(),
+                deployment.getGreengrassDeploymentId(), deployment.getConfigurationArn(),
+                deployment.getDeploymentType(), JobStatus.FAILED.toString(), statusDetails,
+                deployment.getDeploymentDocumentObj() == null ? Collections.emptyList()
+                        : deployment.getDeploymentDocumentObj().getRootPackages());
+    }
+
+    private void markOngoingTerminalOutcome(String deploymentId, TerminalOutcome outcome) {
+        try {
+            deploymentDirectoryManager.markOngoingDeploymentTerminal(deploymentId, outcome);
+        } catch (IOException e) {
+            logger.atError().kv("terminalOutcome", outcome).setCause(e)
+                    .log("Unable to record terminal deployment outcome");
+        }
     }
 
     private void updateStatusDetailsFromException(Map<String, Object> statusDetails, Throwable failureCause,

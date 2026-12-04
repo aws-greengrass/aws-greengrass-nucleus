@@ -1507,7 +1507,7 @@ class DeploymentTaskIntegrationTest extends BaseITCase {
         // the task exits before resolution, so the targets are unknown and the cleanup must not run
         assertEquals(DeploymentResult.DeploymentStatus.FAILED_NO_STATE_CHANGE,
                 result.get(DEPLOYMENT_TIMEOUT, TimeUnit.SECONDS).getDeploymentStatus());
-        verify(spiedComponentManager, never()).cleanupStaleVersions(anyBoolean(), any());
+        verify(spiedComponentManager, never()).cleanupStaleVersions(anyBoolean(), any(), any());
         assertRecipeArtifactExists(target);
     }
 
@@ -1532,7 +1532,7 @@ class DeploymentTaskIntegrationTest extends BaseITCase {
         ExecutionException thrown =
                 assertThrows(ExecutionException.class, () -> result.get(DEPLOYMENT_TIMEOUT, TimeUnit.SECONDS));
         assertThat(thrown.getCause(), instanceOf(InterruptedException.class));
-        verify(spiedComponentManager, never()).cleanupStaleVersions(anyBoolean(), any());
+        verify(spiedComponentManager, never()).cleanupStaleVersions(anyBoolean(), any(), any());
         assertRecipeArtifactExists(target);
     }
 
@@ -1558,7 +1558,7 @@ class DeploymentTaskIntegrationTest extends BaseITCase {
 
         assertEquals(DeploymentResult.DeploymentStatus.FAILED_NO_STATE_CHANGE,
                 result.get(DEPLOYMENT_TIMEOUT, TimeUnit.SECONDS).getDeploymentStatus());
-        verify(spiedComponentManager, never()).cleanupStaleVersions(anyBoolean(), any());
+        verify(spiedComponentManager, never()).cleanupStaleVersions(anyBoolean(), any(), any());
         assertRecipeArtifactExists(target);
     }
 
@@ -1588,7 +1588,7 @@ class DeploymentTaskIntegrationTest extends BaseITCase {
         assertThat(thrown.getCause(), instanceOf(InterruptedException.class));
         verify(spiedComponentManager).preparePackages(anyList());
         // cleanup runs, and the resolved keep map is what preserves this deployment's target
-        verify(spiedComponentManager).cleanupStaleVersions(eq(true), any());
+        verify(spiedComponentManager).cleanupStaleVersions(eq(true), any(), any());
         assertRecipeArtifactExists(target);
     }
 
@@ -1622,7 +1622,7 @@ class DeploymentTaskIntegrationTest extends BaseITCase {
         assertThat(thrown.getCause(), instanceOf(InterruptedException.class));
         // the resolved versions reach the cleanup, which is what spares the downloaded artifacts
         verify(spiedComponentManager).cleanupStaleVersions(eq(true),
-                argThat(versions -> "1.0.0".equals(versions.get(BREAKING_APP_NAME))));
+                argThat(versions -> "1.0.0".equals(versions.get(BREAKING_APP_NAME))), any());
         assertRecipeArtifactExists(target);
     }
 
@@ -1655,7 +1655,7 @@ class DeploymentTaskIntegrationTest extends BaseITCase {
             } finally {
                 sweepComplete.countDown();
             }
-        }).when(spiedComponentManager).cleanupStaleVersions(anyBoolean(), any());
+        }).when(spiedComponentManager).cleanupStaleVersions(anyBoolean(), any(), any());
 
         preloadLocalStoreContent(BREAKING_APP_NAME, "3.0.0");
         Future<DeploymentResult> cancelled = submitSampleJobDocument(
@@ -1670,7 +1670,7 @@ class DeploymentTaskIntegrationTest extends BaseITCase {
         // its own sweep ran to completion and spared its versions
         assertTrue(sweepComplete.await(DEPLOYMENT_TIMEOUT, TimeUnit.SECONDS));
         verify(spiedComponentManager).cleanupStaleVersions(eq(true),
-                argThat(versions -> "3.0.0".equals(versions.get(BREAKING_APP_NAME))));
+                argThat(versions -> "3.0.0".equals(versions.get(BREAKING_APP_NAME))), any());
         assertRecipeArtifactExists(cancelledTarget);
 
         // the next deployment to finish reclaims them
@@ -1692,12 +1692,20 @@ class DeploymentTaskIntegrationTest extends BaseITCase {
     @SuppressWarnings("PMD.AvoidCatchingGenericException")
     private Future<DeploymentResult> submitSampleJobDocument(URI uri, Long timestamp, ThingGroupHelper helper,
                                                              ComponentManager compManager) throws Exception {
-        kernel.getContext().get(DeploymentDirectoryManager.class)
-                .createNewDeploymentDirectory("testFleetConfigArn" + deploymentCount.getAndIncrement());
-
         sampleJobDocument = OBJECT_MAPPER.readValue(new File(uri), DeploymentDocument.class);
         sampleJobDocument.setTimestamp(timestamp);
         sampleJobDocument.setGroupName(MOCK_GROUP_NAME);
+
+        DeploymentDirectoryManager deploymentDirectoryManager =
+                kernel.getContext().get(DeploymentDirectoryManager.class);
+        // DeploymentService removes the ongoing link when a deployment reports a terminal status. This helper
+        // bypasses DeploymentService, so do it here: an ongoing link left behind means the next deployment treats
+        // the previous one as interrupted and inherits its rollback snapshot as the baseline, which would roll back
+        // past a deployment that actually completed.
+        if (deploymentDirectoryManager.hasOngoingDeploymentDirectory()) {
+            deploymentDirectoryManager.persistLastSuccessfulDeployment();
+        }
+        deploymentDirectoryManager.createNewDeploymentDirectory("testFleetConfigArn" + deploymentCount.getAndIncrement());
         DefaultDeploymentTask deploymentTask =
                 new DefaultDeploymentTask(dependencyResolver, compManager, kernelConfigResolver,
                         deploymentConfigMerger, logger,
