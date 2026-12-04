@@ -5,8 +5,14 @@
 
 package com.aws.greengrass.deployment.activator;
 
+import com.aws.greengrass.config.Configuration;
+import com.aws.greengrass.config.ConfigurationReader;
+import com.aws.greengrass.config.Topics;
+import com.aws.greengrass.dependency.Context;
 import com.aws.greengrass.deployment.DeploymentConfigMerger;
 import com.aws.greengrass.deployment.EndpointSwitchState;
+import com.aws.greengrass.deployment.errorcode.DeploymentErrorCode;
+import com.aws.greengrass.deployment.exceptions.DeploymentException;
 import com.aws.greengrass.deployment.exceptions.ServiceUpdateException;
 import com.aws.greengrass.deployment.model.Deployment;
 import com.aws.greengrass.deployment.model.DeploymentDocument;
@@ -16,10 +22,12 @@ import com.aws.greengrass.lifecyclemanager.Kernel;
 import com.aws.greengrass.lifecyclemanager.exceptions.ServiceLoadException;
 import com.aws.greengrass.mqttclient.MqttClient;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 
@@ -54,17 +62,32 @@ public class DefaultActivator extends DeploymentActivator {
         String deploymentId = deployment.getId();
         boolean autoRollback = isAutoRollbackRequested(deploymentDocument);
 
-        // Endpoint switch deployments force config snapshot and rollback regardless of FailureHandlingPolicy,
-        // so that we can restore the original endpoint if the new one is unreachable after applying the change.
-        // Only check when auto-rollback is not already requested to avoid redundant config store reads.
+        // Endpoint switch deployments force rollback regardless of FailureHandlingPolicy, so that we can restore
+        // the original endpoint if the new one is unreachable after applying the change. Only check when
+        // auto-rollback is not already requested to avoid redundant config store reads.
         boolean forceSnapshotForEndpointSwitch = !autoRollback && isEndpointSwitch(deploymentId);
         if (forceSnapshotForEndpointSwitch) {
             logger.atInfo(MERGE_CONFIG_EVENT_KEY)
                     .log("Endpoint switch deployment: forcing config snapshot and rollback support");
         }
-        if ((autoRollback || forceSnapshotForEndpointSwitch)
-                && !takeConfigSnapshot(totallyCompleteFuture)) {
-            return;
+        // The snapshot is taken for every failure policy: the merge below makes configuration durable before
+        // anything verifies it, and the policy governs whether a failed deployment rolls back, not whether an
+        // interrupted one can be recovered from. The application is counted once the snapshot is on disk, so a
+        // deployment interrupted mid-activation on every allowed attempt can be recognised at the next launch.
+        // Without a deployment directory there is nowhere to record either and nothing tracking the deployment that
+        // could use them; a deployment that would roll back still fails there, as it always has, while one that
+        // would not proceeds unrecorded.
+        boolean recordable = deploymentDirectoryManager.hasOngoingDeploymentDirectory() || autoRollback
+                || forceSnapshotForEndpointSwitch;
+        if (recordable) {
+            if (!takeConfigSnapshot(totallyCompleteFuture)
+                    || !recordProcessingAttempt(autoRollback || forceSnapshotForEndpointSwitch,
+                    totallyCompleteFuture)) {
+                return;
+            }
+        } else {
+            logger.atWarn(MERGE_CONFIG_EVENT_KEY).kv(DEPLOYMENT_ID_LOG_KEY, deploymentId)
+                    .log("No deployment directory; proceeding without a rollback snapshot or attempt record");
         }
 
         DeploymentConfigMerger.AggregateServicesChangeManager servicesChangeManager =
@@ -120,6 +143,65 @@ public class DefaultActivator extends DeploymentActivator {
             totallyCompleteFuture.complete(null);
         } catch (ServiceUpdateException | ServiceLoadException e) {
             handleFailure(servicesChangeManager, deploymentDocument, deploymentId, totallyCompleteFuture, e);
+        }
+    }
+
+    private boolean recordProcessingAttempt(boolean rollbackOnFailure,
+                                            CompletableFuture<DeploymentResult> totallyCompleteFuture) {
+        try {
+            deploymentDirectoryManager.recordProcessingAttempt(rollbackOnFailure);
+            return true;
+        } catch (IOException e) {
+            logger.atError().setEventType(MERGE_ERROR_LOG_EVENT_KEY).setCause(e)
+                    .log("Failed to record the application of the deployment");
+            totallyCompleteFuture.complete(new DeploymentResult(
+                    DeploymentResult.DeploymentStatus.FAILED_NO_STATE_CHANGE,
+                    new DeploymentException("Failed to record the application of the deployment", e)
+                            .withErrorContext(e, DeploymentErrorCode.IO_WRITE_ERROR)));
+            return false;
+        }
+    }
+
+    /**
+     * Roll back live unverified configuration when a re-delivered deployment fails before activation. The normal
+     * deployment task cannot reach the activator in that case, so reuse the same snapshot merge and service-settling
+     * path explicitly rather than publishing a terminal failure over unverified state.
+     *
+     * @param deployment deployment whose carried baseline must be restored
+     * @param failureCause failure that prevented the current attempt from activating
+     * @return rollback result
+     * @throws InterruptedException if rollback is interrupted
+     */
+    @SuppressWarnings("PMD.AvoidCatchingGenericException")
+    public DeploymentResult rollbackCarriedSnapshot(Deployment deployment, Throwable failureCause)
+            throws InterruptedException {
+        Map<String, Object> snapshotServices = new HashMap<>();
+        try (Context snapshotContext = new Context()) {
+            Configuration snapshot = ConfigurationReader.createFromTLog(snapshotContext,
+                    deploymentDirectoryManager.getSnapshotFilePath());
+            Topics services = snapshot.findTopics(SERVICES_NAMESPACE_TOPIC);
+            if (services != null) {
+                snapshotServices = (Map<String, Object>) services.toPOJO();
+            }
+        } catch (IOException | RuntimeException e) {
+            logger.atError(MERGE_ERROR_LOG_EVENT_KEY).setCause(e)
+                    .log("Unable to read the carried rollback snapshot");
+            return new DeploymentResult(DeploymentResult.DeploymentStatus.FAILED_UNABLE_TO_ROLLBACK, failureCause);
+        }
+
+        CompletableFuture<DeploymentResult> rollbackFuture = new CompletableFuture<>();
+        DeploymentConfigMerger.AggregateServicesChangeManager rollbackManager =
+                new DeploymentConfigMerger.AggregateServicesChangeManager(kernel, snapshotServices);
+        // This manager is created after the unverified attempt, so a service which that attempt broke is not
+        // "already broken" for rollback purposes. Track and repair every broken service named by the snapshot.
+        rollbackManager.getAlreadyBrokenServices().clear();
+        rollback(deployment.getDeploymentDocumentObj(), rollbackFuture, failureCause, rollbackManager);
+        try {
+            return rollbackFuture.get();
+        } catch (ExecutionException e) {
+            logger.atError(MERGE_ERROR_LOG_EVENT_KEY).setCause(e)
+                    .log("Carried snapshot rollback completed exceptionally");
+            return new DeploymentResult(DeploymentResult.DeploymentStatus.FAILED_UNABLE_TO_ROLLBACK, failureCause);
         }
     }
 

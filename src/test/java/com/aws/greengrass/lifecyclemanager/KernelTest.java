@@ -64,6 +64,7 @@ import static com.aws.greengrass.deployment.DeviceConfiguration.DEFAULT_NUCLEUS_
 import static com.aws.greengrass.deployment.bootstrap.BootstrapSuccessCode.NO_OP;
 import static com.aws.greengrass.deployment.bootstrap.BootstrapSuccessCode.REQUEST_REBOOT;
 import static com.aws.greengrass.deployment.bootstrap.BootstrapSuccessCode.REQUEST_RESTART;
+import static com.aws.greengrass.deployment.model.Deployment.DeploymentStage.DEFAULT;
 import static com.aws.greengrass.deployment.model.Deployment.DeploymentStage.BOOTSTRAP;
 import static com.aws.greengrass.deployment.model.Deployment.DeploymentStage.KERNEL_ACTIVATION;
 import static com.aws.greengrass.deployment.model.Deployment.DeploymentStage.KERNEL_ROLLBACK;
@@ -90,11 +91,13 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+@SuppressWarnings({"PMD.CouplingBetweenObjects", "PMD.ExcessiveClassLength"})
 @ExtendWith({GGExtension.class, MockitoExtension.class})
 class KernelTest {
     private static final String EXPECTED_CONFIG_OUTPUT =
@@ -375,6 +378,69 @@ class KernelTest {
         assertEquals("1.0.0", rootPackageNameAndVersion.get("service1"));
         assertEquals("1.1.0", rootPackageNameAndVersion.get("service2"));
 
+    }
+
+    @Test
+    void GIVEN_explicit_config_WHEN_interrupted_deployment_is_exhausted_THEN_explicit_config_suppresses_restore()
+            throws Exception {
+        DeploymentDirectoryManager deploymentDirectoryManager = mock(DeploymentDirectoryManager.class);
+        KernelCommandLine kernelCommandLine = mock(KernelCommandLine.class);
+        doReturn(tempFile.toString()).when(kernelCommandLine).getProvidedConfigPathName();
+        KernelLifecycle kernelLifecycle = wireDefaultStage(deploymentDirectoryManager, kernelCommandLine);
+
+        kernel.parseArgs();
+
+        verify(deploymentDirectoryManager, never()).assessUnfinishedDeploymentAtLaunch();
+        verify(kernelLifecycle).initConfigAndTlog();
+        verify(kernelLifecycle, never()).initConfigAndTlog(anyString());
+    }
+
+    @Test
+    void GIVEN_initial_config_WHEN_interrupted_deployment_is_exhausted_THEN_initial_config_suppresses_restore()
+            throws Exception {
+        DeploymentDirectoryManager deploymentDirectoryManager = mock(DeploymentDirectoryManager.class);
+        KernelCommandLine kernelCommandLine = mock(KernelCommandLine.class);
+        doReturn(tempFile.toString()).when(kernelCommandLine).getProvidedInitialConfigPath();
+        KernelLifecycle kernelLifecycle = wireDefaultStage(deploymentDirectoryManager, kernelCommandLine);
+
+        kernel.parseArgs();
+
+        verify(deploymentDirectoryManager, never()).assessUnfinishedDeploymentAtLaunch();
+        verify(kernelLifecycle).initConfigAndTlog();
+        verify(kernelLifecycle, never()).initConfigAndTlog(anyString());
+    }
+
+    @Test
+    void GIVEN_restoring_interrupted_deployment_fails_WHEN_args_parsed_THEN_boot_config_on_disk(
+            ExtensionContext context) throws Exception {
+        RuntimeException restoreFailure = new RuntimeException("restore failed");
+        ignoreExceptionOfType(context, RuntimeException.class);
+        DeploymentDirectoryManager deploymentDirectoryManager = mock(DeploymentDirectoryManager.class);
+        doReturn(mockFile).when(deploymentDirectoryManager).assessUnfinishedDeploymentAtLaunch();
+        KernelCommandLine kernelCommandLine = mock(KernelCommandLine.class);
+        KernelLifecycle kernelLifecycle = wireDefaultStage(deploymentDirectoryManager, kernelCommandLine);
+        doThrow(restoreFailure).when(kernelLifecycle).initConfigAndTlog(mockFile.toString());
+
+        kernel.parseArgs();
+
+        verify(kernelLifecycle).initConfigAndTlog(mockFile.toString());
+        verify(kernelLifecycle).initConfigAndTlog();
+        verify(deploymentDirectoryManager).recordLaunchRestoreFailed();
+        verify(kernelCommandLine).setProvidedConfigPathName(null);
+    }
+
+    @Test
+    void GIVEN_interrupted_local_deployment_below_limit_WHEN_kernel_launches_THEN_requeue_it() throws Exception {
+        Deployment local = new Deployment("{}", Deployment.DeploymentType.LOCAL, "local-id");
+        DeploymentDirectoryManager deploymentDirectoryManager = mock(DeploymentDirectoryManager.class);
+        doReturn(local).when(deploymentDirectoryManager).takeDeploymentToRequeueAtLaunch();
+        KernelCommandLine kernelCommandLine = mock(KernelCommandLine.class);
+        wireDefaultStage(deploymentDirectoryManager, kernelCommandLine);
+
+        kernel.parseArgs().launch();
+
+        assertEquals(local, kernel.getContext().get(DeploymentQueue.class).poll());
+        verify(deploymentDirectoryManager).takeDeploymentToRequeueAtLaunch();
     }
 
     @SuppressWarnings("PMD.AvoidCatchingGenericException")
@@ -886,6 +952,20 @@ class KernelTest {
         // Assert
         assertTrue(result.isEmpty());
     }
+    private KernelLifecycle wireDefaultStage(DeploymentDirectoryManager deploymentDirectoryManager,
+                                             KernelCommandLine kernelCommandLine) {
+        KernelLifecycle kernelLifecycle = mock(KernelLifecycle.class);
+        kernel.setKernelLifecycle(kernelLifecycle);
+        KernelAlternatives kernelAlternatives = mock(KernelAlternatives.class);
+        doReturn(DEFAULT).when(kernelAlternatives).determineDeploymentStage(any(), any());
+        doReturn(tempFile).when(kernelAlternatives).getLaunchParamsPath();
+        kernel.getContext().put(KernelAlternatives.class, kernelAlternatives);
+        doReturn(deploymentDirectoryManager).when(kernelCommandLine).getDeploymentDirectoryManager();
+        doReturn(mock(BootstrapManager.class)).when(kernelCommandLine).getBootstrapManager();
+        kernel.setKernelCommandLine(kernelCommandLine);
+        return kernelLifecycle;
+    }
+
     static class TestClass extends GreengrassService {
         public TestClass(Topics topics) {
             super(topics);

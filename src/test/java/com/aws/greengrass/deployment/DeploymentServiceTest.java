@@ -15,6 +15,7 @@ import com.aws.greengrass.config.Topic;
 import com.aws.greengrass.config.Topics;
 import com.aws.greengrass.deployment.exceptions.DeploymentTaskFailureException;
 import com.aws.greengrass.deployment.model.Deployment;
+import com.aws.greengrass.deployment.model.Deployment.TerminalOutcome;
 import com.aws.greengrass.deployment.model.DeploymentResult;
 import com.aws.greengrass.deployment.model.DeploymentResult.DeploymentStatus;
 import com.aws.greengrass.deployment.model.DeploymentTaskMetadata;
@@ -35,6 +36,7 @@ import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.verification.VerificationWithTimeout;
@@ -85,8 +87,10 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
@@ -110,6 +114,8 @@ class DeploymentServiceTest extends GGServiceTestUtil {
             "arn:aws:greengrass:us-east-1:12345678910:configuration:thinggroup/group1:1";
 
     private static final VerificationWithTimeout WAIT_FOUR_SECONDS = timeout(Duration.ofSeconds(4).toMillis());
+    private static final VerificationWithTimeout WAIT_TEN_SECONDS = timeout(Duration.ofSeconds(10).toMillis());
+    private static final VerificationWithTimeout WAIT_THIRTY_SECONDS = timeout(Duration.ofSeconds(30).toMillis());
     @Mock
     ExecutorService mockExecutorService;
     CompletableFuture<DeploymentResult> mockFuture = spy(new CompletableFuture<>());
@@ -187,6 +193,7 @@ class DeploymentServiceTest extends GGServiceTestUtil {
             try {
                 deploymentService.startup();
             } catch (InterruptedException ignore) {
+
             }
         });
         deploymentServiceThread.start();
@@ -194,6 +201,154 @@ class DeploymentServiceTest extends GGServiceTestUtil {
         boolean running = cdl.await(1, TimeUnit.SECONDS);
         Slf4jLogAdapter.removeGlobalListener(listener);
         assertTrue(running, "Deployment service must be running");
+    }
+
+    @ParameterizedTest
+    @EnumSource(TerminalOutcome.class)
+    void GIVEN_terminal_deployment_at_launch_WHEN_service_starts_THEN_republish_without_execution(
+            TerminalOutcome outcome) throws Exception {
+        Deployment terminal = terminalDeployment(outcome, Deployment.DeploymentType.SHADOW);
+        when(deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch()).thenReturn(terminal);
+        startDeploymentServiceInAnotherThread();
+
+        String expectedJobStatus = TerminalOutcome.CANCELED.equals(outcome)
+                ? JobStatus.CANCELED.toString() : JobStatus.FAILED.toString();
+        ArgumentCaptor<Map<String, Object>> details = ArgumentCaptor.forClass(Map.class);
+        verify(deploymentStatusKeeper, WAIT_TEN_SECONDS).persistAndPublishDeploymentStatus(
+                eq(TEST_JOB_ID_1), eq(TEST_UUID), eq(TEST_CONFIGURATION_ARN),
+                eq(Deployment.DeploymentType.SHADOW), eq(expectedJobStatus), details.capture(),
+                eq(Collections.emptyList()));
+        verify(mockExecutorService, never()).submit(any(DefaultDeploymentTask.class));
+        if (!TerminalOutcome.CANCELED.equals(outcome)) {
+            assertEquals(expectedDetailedStatus(outcome),
+                    details.getValue().get(DeploymentService.DEPLOYMENT_DETAILED_STATUS_KEY));
+        }
+    }
+
+    @Test
+    void GIVEN_terminal_previous_failure_WHEN_same_cloud_deployment_redelivered_THEN_republish_without_applying()
+            throws Exception {
+        Deployment terminal = terminalDeployment(TerminalOutcome.INTERRUPTED_RESTORED,
+                Deployment.DeploymentType.SHADOW);
+        when(deploymentDirectoryManager.findTerminalDeployment(TEST_UUID)).thenReturn(terminal);
+        deploymentQueue.offer(new Deployment(getTestDeploymentDocument(), Deployment.DeploymentType.SHADOW,
+                TEST_JOB_ID_1));
+
+        startDeploymentServiceInAnotherThread();
+
+        verify(deploymentStatusKeeper, WAIT_TEN_SECONDS).persistAndPublishDeploymentStatus(
+                eq(TEST_JOB_ID_1), eq(TEST_UUID), eq(TEST_CONFIGURATION_ARN),
+                eq(Deployment.DeploymentType.SHADOW), eq(JobStatus.FAILED.toString()), any(), any());
+        verify(mockExecutorService, never()).submit(any(DefaultDeploymentTask.class));
+        verify(deploymentDirectoryManager, never()).createNewDeploymentDirectory(anyString());
+    }
+
+
+    @Test
+    void GIVEN_kernel_activation_resume_with_terminal_marker_WHEN_dequeued_THEN_resume_is_not_dropped()
+            throws Exception {
+        Deployment resumed = new Deployment("{}", Deployment.DeploymentType.SHADOW, TEST_JOB_ID_1);
+        resumed.setDeploymentStage(Deployment.DeploymentStage.KERNEL_ACTIVATION);
+        assertFalse(deploymentService.shouldCheckTerminalDeployment(resumed));
+        verify(deploymentDirectoryManager, never()).findTerminalDeployment(anyString());
+    }
+
+    @Test
+    void GIVEN_carried_snapshot_and_rollback_policy_WHEN_pre_activation_fails_THEN_rollback_before_reporting(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionUltimateCauseOfType(context, DeploymentTaskFailureException.class);
+        deploymentQueue.offer(new Deployment(getTestDeploymentDocument(), Deployment.DeploymentType.SHADOW,
+                TEST_JOB_ID_1));
+        mockFuture.complete(new DeploymentResult(DeploymentStatus.FAILED_NO_STATE_CHANGE,
+                new DeploymentTaskFailureException("pre-activation")));
+        when(mockExecutorService.submit(any(DefaultDeploymentTask.class))).thenReturn(mockFuture);
+        when(deploymentDirectoryManager.ongoingDeploymentHasCarriedRollbackSnapshot()).thenReturn(true);
+        when(deploymentDirectoryManager.ongoingDeploymentRollsBackOnFailure()).thenReturn(true);
+        when(deploymentConfigMerger.rollbackCarriedSnapshot(any(Deployment.class), any()))
+                .thenReturn(new DeploymentResult(DeploymentStatus.FAILED_ROLLBACK_COMPLETE,
+                        new DeploymentTaskFailureException("pre-activation")));
+
+        startDeploymentServiceInAnotherThread();
+
+        verify(deploymentStatusKeeper, WAIT_THIRTY_SECONDS).persistAndPublishDeploymentStatus(eq(TEST_JOB_ID_1),
+                eq(TEST_UUID), eq(TEST_CONFIGURATION_ARN), eq(Deployment.DeploymentType.SHADOW),
+                eq(JobStatus.FAILED.toString()), any(), any());
+        verify(deploymentConfigMerger).rollbackCarriedSnapshot(any(Deployment.class), any());
+        verify(deploymentDirectoryManager).persistLastFailedDeployment();
+    }
+
+    @Test
+    void GIVEN_carried_snapshot_WHEN_pre_activation_rollback_fails_THEN_keep_baseline_and_mark_terminal(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionUltimateCauseOfType(context, DeploymentTaskFailureException.class);
+        deploymentQueue.offer(new Deployment(getTestDeploymentDocument(), Deployment.DeploymentType.SHADOW,
+                TEST_JOB_ID_1));
+        mockFuture.complete(new DeploymentResult(DeploymentStatus.FAILED_NO_STATE_CHANGE,
+                new DeploymentTaskFailureException("pre-activation")));
+        when(mockExecutorService.submit(any(DefaultDeploymentTask.class))).thenReturn(mockFuture);
+        when(deploymentDirectoryManager.ongoingDeploymentHasCarriedRollbackSnapshot()).thenReturn(true);
+        when(deploymentDirectoryManager.ongoingDeploymentRollsBackOnFailure()).thenReturn(true);
+        when(deploymentConfigMerger.rollbackCarriedSnapshot(any(Deployment.class), any()))
+                .thenReturn(new DeploymentResult(DeploymentStatus.FAILED_UNABLE_TO_ROLLBACK,
+                        new DeploymentTaskFailureException("rollback")));
+
+        startDeploymentServiceInAnotherThread();
+
+        verify(deploymentStatusKeeper, WAIT_THIRTY_SECONDS).persistAndPublishDeploymentStatus(eq(TEST_JOB_ID_1),
+                eq(TEST_UUID), eq(TEST_CONFIGURATION_ARN), eq(Deployment.DeploymentType.SHADOW),
+                eq(JobStatus.FAILED.toString()), any(), any());
+        verify(deploymentDirectoryManager).markOngoingDeploymentTerminal(
+                TEST_UUID, TerminalOutcome.FAILED_UNVERIFIED);
+        verify(deploymentDirectoryManager, never()).persistLastFailedDeployment();
+    }
+
+    @Test
+    void GIVEN_own_snapshot_WHEN_pre_activation_fails_THEN_report_ordinary_failure_and_clear_link(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionUltimateCauseOfType(context, DeploymentTaskFailureException.class);
+        deploymentQueue.offer(new Deployment(getTestDeploymentDocument(), Deployment.DeploymentType.SHADOW,
+                TEST_JOB_ID_1));
+        mockFuture.complete(new DeploymentResult(DeploymentStatus.FAILED_NO_STATE_CHANGE,
+                new DeploymentTaskFailureException("pre-activation")));
+        when(mockExecutorService.submit(any(DefaultDeploymentTask.class))).thenReturn(mockFuture);
+        when(deploymentDirectoryManager.ongoingDeploymentHasCarriedRollbackSnapshot()).thenReturn(false);
+
+        startDeploymentServiceInAnotherThread();
+
+        verify(deploymentStatusKeeper, WAIT_TEN_SECONDS).persistAndPublishDeploymentStatus(eq(TEST_JOB_ID_1),
+                eq(TEST_UUID), eq(TEST_CONFIGURATION_ARN), eq(Deployment.DeploymentType.SHADOW),
+                eq(JobStatus.FAILED.toString()), any(), any());
+        verify(deploymentDirectoryManager).persistLastFailedDeployment();
+        verify(deploymentDirectoryManager, never()).exhaustProcessingAttempts();
+        InOrder completionOrder = inOrder(deploymentDirectoryManager, deploymentStatusKeeper);
+        completionOrder.verify(deploymentDirectoryManager).persistLastFailedDeployment();
+        completionOrder.verify(deploymentStatusKeeper).persistAndPublishDeploymentStatus(
+                eq(TEST_JOB_ID_1), eq(TEST_UUID), eq(TEST_CONFIGURATION_ARN),
+                eq(Deployment.DeploymentType.SHADOW), eq(JobStatus.FAILED.toString()), any(), any());
+    }
+
+    private Deployment terminalDeployment(TerminalOutcome outcome, Deployment.DeploymentType type) {
+        Deployment terminal = mock(Deployment.class);
+        when(terminal.getTerminalOutcome()).thenReturn(outcome);
+        when(terminal.getId()).thenReturn(TEST_JOB_ID_1);
+        when(terminal.getGreengrassDeploymentId()).thenReturn(TEST_UUID);
+        when(terminal.getConfigurationArn()).thenReturn(TEST_CONFIGURATION_ARN);
+        when(terminal.getDeploymentType()).thenReturn(type);
+        lenient().when(terminal.getProcessingAttempts()).thenReturn(3);
+        return terminal;
+    }
+
+    private static String expectedDetailedStatus(TerminalOutcome outcome) {
+        switch (outcome) {
+            case INTERRUPTED_RESTORED:
+                return DeploymentStatus.FAILED_ROLLBACK_COMPLETE.name();
+            case INTERRUPTED_ROLLBACK_NOT_REQUESTED:
+                return DeploymentStatus.FAILED_ROLLBACK_NOT_REQUESTED.name();
+            case FAILED_UNVERIFIED:
+            case INTERRUPTED_UNABLE_TO_ROLLBACK:
+            default:
+                return DeploymentStatus.FAILED_UNABLE_TO_ROLLBACK.name();
+        }
     }
 
     @Test
@@ -436,6 +591,11 @@ class DeploymentServiceTest extends GGServiceTestUtil {
         verify(mockExecutorService, timeout(1000)).submit(any(DefaultDeploymentTask.class));
         verify(deploymentStatusKeeper, timeout(2000)).persistAndPublishDeploymentStatus(eq(TEST_JOB_ID_1),
                 eq(expectedUuid), eq(expectedConfigArn), eq(type), eq(JobStatus.SUCCEEDED.toString()), any(), any());
+        InOrder completionOrder = inOrder(deploymentDirectoryManager, deploymentStatusKeeper);
+        completionOrder.verify(deploymentDirectoryManager, timeout(2000)).persistLastSuccessfulDeployment();
+        completionOrder.verify(deploymentStatusKeeper, timeout(2000)).persistAndPublishDeploymentStatus(
+                eq(TEST_JOB_ID_1), eq(expectedUuid), eq(expectedConfigArn), eq(type),
+                eq(JobStatus.SUCCEEDED.toString()), any(), any());
         ArgumentCaptor<Map<String, Object>> mapCaptor = ArgumentCaptor.forClass(Map.class);
         verify(mockComponentsToGroupPackages).replaceAndWait(mapCaptor.capture());
         Map<String, Object> groupToRootPackages = mapCaptor.getValue();
@@ -635,6 +795,8 @@ class DeploymentServiceTest extends GGServiceTestUtil {
                 eq(TEST_UUID), eq(TEST_CONFIGURATION_ARN), eq(Deployment.DeploymentType.IOT_JOBS),
                 eq(JobStatus.IN_PROGRESS.toString()), any(), eq(EXPECTED_ROOT_PACKAGE_LIST));
         verify(updateSystemPolicyService, WAIT_FOUR_SECONDS).discardPendingUpdateAction(TEST_DEPLOYMENT_ID);
+        verify(deploymentDirectoryManager, WAIT_FOUR_SECONDS).markOngoingDeploymentTerminal(
+                TEST_DEPLOYMENT_ID, TerminalOutcome.CANCELED);
         verify(mockFuture, WAIT_FOUR_SECONDS).cancel(true);
     }
 
@@ -661,6 +823,8 @@ class DeploymentServiceTest extends GGServiceTestUtil {
         // Expecting three invocations, once for each retry attempt
         verify(mockExecutorService, WAIT_FOUR_SECONDS).submit(any(DefaultDeploymentTask.class));
         verify(updateSystemPolicyService, WAIT_FOUR_SECONDS).discardPendingUpdateAction(TEST_DEPLOYMENT_ID);
+        verify(deploymentDirectoryManager, WAIT_FOUR_SECONDS).markOngoingDeploymentTerminal(
+                TEST_DEPLOYMENT_ID, TerminalOutcome.CANCELED);
         verify(mockFuture, WAIT_FOUR_SECONDS).cancel(true);
         verify(deploymentStatusKeeper, WAIT_FOUR_SECONDS).persistAndPublishDeploymentStatus(eq(TEST_JOB_ID_1),
                 eq(TEST_UUID), eq(TEST_CONFIGURATION_ARN), eq(Deployment.DeploymentType.IOT_JOBS),

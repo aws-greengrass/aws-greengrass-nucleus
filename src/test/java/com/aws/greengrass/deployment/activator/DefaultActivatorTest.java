@@ -25,9 +25,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.ExtensionContext;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,8 +45,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -81,15 +87,47 @@ class DefaultActivatorTest {
     @Test
     void GIVEN_endpoint_switch_with_DO_NOTHING_WHEN_activate_THEN_snapshot_taken() throws Exception {
         when(endpointSwitchState.isEndpointSwitchDeployment("testId")).thenReturn(true);
-        Path snapshotPath = mock(Path.class);
-        when(deploymentDirectoryManager.getSnapshotFilePath()).thenReturn(snapshotPath);
 
         CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
 
         defaultActivator.activate(createNewConfig(), createDeployment(FailureHandlingPolicy.DO_NOTHING),
                 System.currentTimeMillis(), future);
 
-        verify(deploymentDirectoryManager).takeConfigSnapshot(snapshotPath);
+        verify(deploymentDirectoryManager).takeRollbackSnapshotUnlessPresent();
+        verify(deploymentDirectoryManager).recordProcessingAttempt(true);
+        InOrder order = inOrder(deploymentDirectoryManager);
+        order.verify(deploymentDirectoryManager).takeRollbackSnapshotUnlessPresent();
+        order.verify(deploymentDirectoryManager).recordProcessingAttempt(true);
+    }
+
+    @Test
+    void GIVEN_attempt_record_write_fails_WHEN_activating_THEN_fail_without_merging(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, IOException.class);
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
+        doThrow(new IOException("disk full")).when(deploymentDirectoryManager).recordProcessingAttempt(true);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+
+        defaultActivator.activate(createNewConfig(), createDeployment(FailureHandlingPolicy.ROLLBACK),
+                System.currentTimeMillis(), future);
+
+        assertEquals(DeploymentResult.DeploymentStatus.FAILED_NO_STATE_CHANGE,
+                future.get().getDeploymentStatus());
+        verify(defaultActivator, never()).updateConfiguration(anyLong(), any());
+    }
+
+    @Test
+    void GIVEN_no_directory_and_DO_NOTHING_WHEN_activating_THEN_proceed_without_recovery_record() throws Exception {
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(false);
+        when(endpointSwitchState.isEndpointSwitchDeployment("testId")).thenReturn(false);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+
+        defaultActivator.activate(createNewConfig(), createDeployment(FailureHandlingPolicy.DO_NOTHING),
+                System.currentTimeMillis(), future);
+
+        assertEquals(DeploymentResult.DeploymentStatus.SUCCESSFUL, future.get().getDeploymentStatus());
+        verify(deploymentDirectoryManager, never()).takeRollbackSnapshotUnlessPresent();
+        verify(deploymentDirectoryManager, never()).recordProcessingAttempt(anyBoolean());
     }
 
     @Test
@@ -97,8 +135,6 @@ class DefaultActivatorTest {
             ExtensionContext extContext) throws Exception {
         ignoreExceptionOfType(extContext, ServiceUpdateException.class);
         when(endpointSwitchState.isEndpointSwitchDeployment("testId")).thenReturn(true);
-        Path snapshotPath = mock(Path.class);
-        when(deploymentDirectoryManager.getSnapshotFilePath()).thenReturn(snapshotPath);
 
         CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
 
@@ -124,6 +160,8 @@ class DefaultActivatorTest {
     void GIVEN_non_endpoint_switch_with_DO_NOTHING_WHEN_failure_THEN_no_rollback(
             ExtensionContext extContext) throws Exception {
         ignoreExceptionOfType(extContext, ServiceUpdateException.class);
+        // DeploymentService creates the deployment directory before submitting any deployment.
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
         when(endpointSwitchState.isEndpointSwitchDeployment("testId")).thenReturn(false);
 
         CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
@@ -142,7 +180,9 @@ class DefaultActivatorTest {
 
         assertEquals(DeploymentResult.DeploymentStatus.FAILED_ROLLBACK_NOT_REQUESTED,
                 future.get().getDeploymentStatus());
-        verify(deploymentDirectoryManager, never()).takeConfigSnapshot(any());
+        // The snapshot is now taken for every failure policy: an interrupted deployment must be recoverable
+        // whether or not a failed one would roll back.
+        verify(deploymentDirectoryManager).takeRollbackSnapshotUnlessPresent();
     }
 
     private Deployment createDeployment(FailureHandlingPolicy policy) {
