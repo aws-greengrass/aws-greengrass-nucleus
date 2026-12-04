@@ -498,7 +498,9 @@ public class ComponentManager implements InjectionActions {
         logger.atDebug("cleanup-stale-versions-start").log();
         Map<String, Set<String>> versionsToKeep = getVersionsToKeep(isDeploymentAborted, currentDeploymentVersions);
         Map<String, Set<String>> versionsToRemove = componentStore.listAvailableComponentVersions();
+        boolean interrupted = false;
         // remove all local versions that does not exist in versionsToKeep
+        sweep:
         for (Map.Entry<String, Set<String>> localVersions : versionsToRemove.entrySet()) {
             String compName = localVersions.getKey();
             Set<String> removeVersions = new HashSet<>(localVersions.getValue());
@@ -506,6 +508,15 @@ public class ComponentManager implements InjectionActions {
                 removeVersions.removeAll(versionsToKeep.get(compName));
             }
             for (String compVersion : removeVersions) {
+                if (Thread.currentThread().isInterrupted()) {
+                    // An interrupt arriving mid-sweep stops it between deletions, so nothing further is
+                    // removed. It does not cover a cancel delivered through a blocking call, which clears
+                    // the flag before the caller reaches cleanup.
+                    logger.atInfo("cleanup-stale-versions-interrupted")
+                            .log("Stopping stale version cleanup; thread was interrupted");
+                    interrupted = true;
+                    break sweep;
+                }
                 try {
                     ComponentIdentifier identifier = new ComponentIdentifier(compName, new Semver(compVersion));
                     removeRecipeDigestIfExists(identifier);
@@ -517,7 +528,8 @@ public class ComponentManager implements InjectionActions {
                 }
             }
         }
-        logger.atDebug("cleanup-stale-versions-finish").log();
+        // Break out rather than return, so the sweep always logs a finish to pair with the start above.
+        logger.atDebug("cleanup-stale-versions-finish").kv("interrupted", interrupted).log();
     }
 
     /**
