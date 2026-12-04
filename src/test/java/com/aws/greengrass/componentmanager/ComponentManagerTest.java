@@ -89,6 +89,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -621,6 +622,81 @@ class ComponentManagerTest {
         assertThat(identifierCaptor.getAllValues(),
                    containsInAnyOrder(MONITORING_SERVICE_PKG_NAME + "-v3.0.0", anotherCompName + "-v1.0.0",
                                       anotherCompName + "-v2.0.0"));
+    }
+
+    @Test
+    void GIVEN_interrupted_thread_WHEN_cleanup_THEN_no_component_deleted() throws Exception {
+        // Service config keeps 1.0.0 and 2.0.0, so 3.0.0 would otherwise be deleted.
+        Collection<GreengrassService> mockOrderedDeps =
+                Collections.singletonList(getMockGreengrassService(MONITORING_SERVICE_PKG_NAME));
+        when(kernel.orderedDependencies()).thenReturn(mockOrderedDeps);
+
+        Map<String, Set<String>> mockArtifacts = new HashMap<>();
+        mockArtifacts.put(MONITORING_SERVICE_PKG_NAME, Sets.newSet("1.0.0", "2.0.0", "3.0.0"));
+        when(componentStore.listAvailableComponentVersions()).thenReturn(mockArtifacts);
+
+        // Mock the recipe digest path so that, if the interrupt guard were absent, this test would fail on the
+        // deleteComponent assertion below rather than on an unmocked call.
+        GreengrassService mockKernelService = mock(GreengrassService.class);
+        Topics runtimeTopics = mock(Topics.class);
+        lenient().when(kernel.getMain()).thenReturn(mockKernelService);
+        lenient().when(mockKernelService.getRuntimeConfig()).thenReturn(runtimeTopics);
+        lenient().when(runtimeTopics.find(any(), any())).thenReturn(null);
+
+        try {
+            // A cancel can land after the caller decided to clean up. Cleanup must stop rather than keep
+            // deleting versions a subsequent deployment may already have staged.
+            Thread.currentThread().interrupt();
+            componentManager.cleanupStaleVersions(true, null);
+
+            verify(componentStore, never()).deleteComponent(any(), any());
+        } finally {
+            // Clear the flag so it cannot leak into other tests running on this thread.
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void GIVEN_sweep_underway_WHEN_interrupted_mid_sweep_THEN_remaining_versions_kept() throws Exception {
+        // The flag-set-on-entry case above is unreachable from both production callers: DefaultDeploymentTask
+        // clears the flag immediately before calling, and KernelUpdateDeploymentTask arrives here after a
+        // blocking get() threw InterruptedException, which clears it. The live path is an interrupt delivered
+        // while the sweep runs -- DockerImageDownloader.cleanup() restores the flag after `docker rmi` is
+        // interrupted, and the next loop iteration must then stop. This covers that path.
+        Collection<GreengrassService> mockOrderedDeps =
+                Collections.singletonList(getMockGreengrassService(MONITORING_SERVICE_PKG_NAME));
+        when(kernel.orderedDependencies()).thenReturn(mockOrderedDeps);
+
+        // Service config keeps 1.0.0 and 2.0.0, leaving three versions queued for deletion.
+        Map<String, Set<String>> mockArtifacts = new HashMap<>();
+        mockArtifacts.put(MONITORING_SERVICE_PKG_NAME,
+                Sets.newSet("1.0.0", "2.0.0", "3.0.0", "4.0.0", "5.0.0"));
+        when(componentStore.listAvailableComponentVersions()).thenReturn(mockArtifacts);
+
+        GreengrassService mockKernelService = mock(GreengrassService.class);
+        Topics runtimeTopics = mock(Topics.class);
+        lenient().when(kernel.getMain()).thenReturn(mockKernelService);
+        lenient().when(mockKernelService.getRuntimeConfig()).thenReturn(runtimeTopics);
+        lenient().when(runtimeTopics.find(any(), any())).thenReturn(null);
+
+        // Interrupt from inside the first deletion, the way DockerImageDownloader.cleanup() does.
+        doAnswer(invocation -> {
+            Thread.currentThread().interrupt();
+            return null;
+        }).when(componentStore).deleteComponent(any(), any());
+
+        try {
+            componentManager.cleanupStaleVersions(true, null);
+
+            // Exactly one deletion ran. The remaining two were skipped, so versions a subsequent deployment
+            // may already have staged survive.
+            verify(componentStore, times(1)).deleteComponent(any(), any());
+            // The guard uses the non-clearing isInterrupted(), so the caller still sees the interrupt.
+            assertTrue(Thread.currentThread().isInterrupted(),
+                    "cleanup must not swallow the interrupt it stopped on");
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test

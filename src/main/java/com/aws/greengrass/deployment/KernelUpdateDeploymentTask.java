@@ -79,12 +79,33 @@ public class KernelUpdateDeploymentTask implements DeploymentTask {
             result = deploymentResultCompletableFuture.get();
         } catch (InterruptedException | ExecutionException | CancellationException e) {
             // nothing to report when deployment is cancelled
-            componentManager.cleanupStaleVersions();
+            sweepStaleVersions();
             return null;
         }
-        componentManager.cleanupStaleVersions();
+        sweepStaleVersions();
         return result;
 
+    }
+
+    /**
+     * Run the stale-version sweep with the interrupt flag cleared, then restore it for the caller.
+     *
+     * <p>{@code DeploymentTaskMetadata.cancel(true)} cancels this task's future and then interrupts the
+     * thread. A {@code get()} on an already-cancelled future neither checks nor clears the flag, so the
+     * interrupt can still be set when the sweep starts, and the per-deletion guard in
+     * {@code ComponentManager} would stop it on its first iteration. #1731 added cleanup on cancel
+     * deliberately, so the sweep has to run; the versions this deployment targets are already listed as
+     * running in the merged config, so they are kept without passing a version map.
+     */
+    private void sweepStaleVersions() {
+        boolean wasInterrupted = Thread.interrupted();
+        try {
+            componentManager.cleanupStaleVersions();
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     private void waitForServicesToStart() {

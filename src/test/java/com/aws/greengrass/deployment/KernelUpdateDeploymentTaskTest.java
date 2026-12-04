@@ -37,6 +37,7 @@ import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import static com.aws.greengrass.dependency.State.BROKEN;
@@ -54,10 +55,13 @@ import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.isA;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.matches;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
@@ -247,5 +251,54 @@ class KernelUpdateDeploymentTaskTest {
         task.cancel();
 
         assertNull(result.get());
+    }
+
+    /**
+     * A cancelled kernel-update deployment still reclaims stale versions. At kernel activation the merged config
+     * already lists this deployment's target versions as running, so they are protected without passing a
+     * version map.
+     */
+    @Test
+    void GIVEN_deployment_activation_WHEN_deployment_cancelled_THEN_stale_versions_cleaned_up() throws Exception {
+        Future<DeploymentResult> result = executorService.submit(task);
+        task.cancel();
+
+        assertNull(result.get());
+        verify(componentManager).cleanupStaleVersions();
+    }
+
+    /**
+     * The cancel above does not interrupt, so it does not reach the state that matters here.
+     * {@code DeploymentTaskMetadata.cancel(true)} cancels the future and then interrupts the thread, and a
+     * {@code get()} on an already-cancelled future neither checks nor clears the flag. The sweep can
+     * therefore start with the interrupt set, which would make the per-deletion guard in
+     * {@code ComponentManager} stop it on the first iteration and silently drop the cleanup #1731 added on
+     * cancel. The state is forced rather than raced, so this pins the outcome for that state, not how often
+     * it occurs.
+     */
+    @Test
+    void GIVEN_cancelled_deployment_WHEN_interrupt_set_outside_get_THEN_sweep_runs_and_interrupt_restored()
+            throws Exception {
+        AtomicBoolean interruptedDuringSweep = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            interruptedDuringSweep.set(Thread.currentThread().isInterrupted());
+            return null;
+        }).when(componentManager).cleanupStaleVersions();
+
+        // Cancel first, so get() throws CancellationException without touching the flag, then interrupt, the
+        // way cancel(true) does. Run call() on this thread so the flag is the one under assertion.
+        task.cancel();
+        Thread.currentThread().interrupt();
+
+        try {
+            assertNull(task.call());
+
+            verify(componentManager).cleanupStaleVersions();
+            assertFalse(interruptedDuringSweep.get(), "sweep must not observe the interrupt flag");
+            // Reads and clears, so the assertion also keeps the flag off the next test.
+            assertTrue(Thread.interrupted(), "interrupt must be restored after the sweep");
+        } finally {
+            Thread.interrupted();
+        }
     }
 }
