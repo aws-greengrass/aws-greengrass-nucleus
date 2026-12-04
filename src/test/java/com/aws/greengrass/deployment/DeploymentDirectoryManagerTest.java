@@ -5,8 +5,13 @@
 
 package com.aws.greengrass.deployment;
 
+import com.aws.greengrass.config.Configuration;
+import com.aws.greengrass.config.ConfigurationReader;
+import com.aws.greengrass.config.ConfigurationWriter;
+import com.aws.greengrass.dependency.Context;
 import com.aws.greengrass.deployment.model.Deployment;
 import com.aws.greengrass.deployment.model.DeploymentDocument;
+import com.aws.greengrass.deployment.model.FailureHandlingPolicy;
 import com.aws.greengrass.lifecyclemanager.Kernel;
 import com.aws.greengrass.testcommons.testutilities.GGExtension;
 import com.aws.greengrass.util.CommitableWriter;
@@ -22,9 +27,20 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.aws.greengrass.componentmanager.KernelConfigResolver.PREV_VERSION_CONFIG_KEY;
+import static com.aws.greengrass.componentmanager.KernelConfigResolver.VERSION_CONFIG_KEY;
 import static com.aws.greengrass.deployment.DeploymentDirectoryManager.BOOTSTRAP_TASK_FILE;
 import static com.aws.greengrass.deployment.DeploymentDirectoryManager.DEPLOYMENT_METADATA_FILE;
 import static com.aws.greengrass.deployment.DeploymentDirectoryManager.ROLLBACK_SNAPSHOT_FILE;
@@ -36,10 +52,20 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.io.FileMatchers.anExistingDirectory;
 import static org.hamcrest.io.FileMatchers.anExistingFile;
 import static org.hamcrest.io.FileMatchers.anExistingFileOrDirectory;
+import static com.aws.greengrass.lifecyclemanager.GreengrassService.SERVICES_NAMESPACE_TOPIC;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.internal.verification.VerificationModeFactory.times;
 
@@ -108,6 +134,81 @@ class DeploymentDirectoryManagerTest {
     }
 
     @Test
+    void GIVEN_finished_link_and_ongoing_point_to_same_directory_WHEN_resolved_THEN_repair_stale_ongoing()
+            throws Exception {
+        Path actual = createNewDeploymentDir(mockArn);
+        Files.createSymbolicLink(deploymentDirectoryManager.getPreviousSuccessDir(), actual);
+
+        assertFalse(deploymentDirectoryManager.hasOngoingDeploymentDirectory());
+        assertFalse(Files.exists(deploymentDirectoryManager.getOngoingDir(), LinkOption.NOFOLLOW_LINKS));
+        assertEquals(actual, Files.readSymbolicLink(deploymentDirectoryManager.getPreviousSuccessDir()));
+    }
+
+    @Test
+    void GIVEN_atomic_finished_link_move_fails_WHEN_deployment_succeeds_THEN_plain_move_preserves_result(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, AtomicMoveNotSupportedException.class);
+        Path actual = createNewDeploymentDir(mockArn);
+        AtomicInteger atomicMoves = new AtomicInteger();
+        AtomicInteger plainMoves = new AtomicInteger();
+        DeploymentDirectoryManager manager = new DeploymentDirectoryManager(kernel, nucleusPaths) {
+            @Override
+            void moveOngoingToFinishedLink(Path finishedLink, boolean atomic) throws IOException {
+                if (atomic) {
+                    atomicMoves.incrementAndGet();
+                    throw new AtomicMoveNotSupportedException("ongoing", "previous-success", "test");
+                }
+                plainMoves.incrementAndGet();
+                super.moveOngoingToFinishedLink(finishedLink, false);
+            }
+        };
+        Path finishedLink = manager.getPreviousSuccessDir();
+
+        manager.persistLastSuccessfulDeployment();
+
+        assertEquals(1, atomicMoves.get());
+        assertEquals(1, plainMoves.get());
+        assertEquals(actual, Files.readSymbolicLink(finishedLink));
+        assertFalse(Files.exists(manager.getOngoingDir(), LinkOption.NOFOLLOW_LINKS));
+    }
+
+    @Test
+    void GIVEN_finished_link_moves_fail_WHEN_deployment_succeeds_THEN_recreate_link_without_losing_result(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, AccessDeniedException.class);
+        Path actual = createNewDeploymentDir(mockArn);
+        DeploymentDirectoryManager manager = new DeploymentDirectoryManager(kernel, nucleusPaths) {
+            @Override
+            void moveOngoingToFinishedLink(Path finishedLink, boolean atomic) throws IOException {
+                throw new AccessDeniedException(getOngoingDir().toString(), finishedLink.toString(), "test");
+            }
+        };
+
+        manager.persistLastSuccessfulDeployment();
+
+        assertEquals(actual, Files.readSymbolicLink(manager.getPreviousSuccessDir()));
+        assertFalse(Files.exists(manager.getOngoingDir(), LinkOption.NOFOLLOW_LINKS));
+    }
+
+    @Test
+    void GIVEN_success_link_without_terminal_marker_WHEN_same_id_redelivered_THEN_infer_success() throws Exception {
+        createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        deploymentDirectoryManager.persistLastSuccessfulDeployment();
+
+        Deployment terminal = deploymentDirectoryManager.findTerminalDeployment(deployment);
+
+        assertNotNull(terminal);
+        assertEquals(Deployment.TerminalOutcome.SUCCESSFUL, terminal.getTerminalOutcome());
+        Deployment differentDelivery = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        differentDelivery.setId("new-configuration-arn");
+        assertNull(deploymentDirectoryManager.findTerminalDeployment(differentDelivery));
+    }
+
+    @Test
     void GIVEN_previous_deployment_WHEN_new_deployment_finishes_THEN_cleanup_previous_deployment() throws Exception {
         Path actual1 = createNewDeploymentDir(mockArn);
         deploymentDirectoryManager.persistLastFailedDeployment();
@@ -171,6 +272,385 @@ class DeploymentDirectoryManagerTest {
         assertEquals(actual.resolve(ROLLBACK_SNAPSHOT_FILE), deploymentDirectoryManager.getSnapshotFilePath());
         assertEquals(actual.resolve(TARGET_CONFIG_FILE), deploymentDirectoryManager.getTargetConfigFilePath());
         assertEquals(actual.resolve(BOOTSTRAP_TASK_FILE), deploymentDirectoryManager.getBootstrapTaskFilePath());
+    }
+
+    @Test
+    void GIVEN_deployment_metadata_WHEN_attempts_recorded_and_metadata_rewritten_THEN_count_is_preserved()
+            throws Exception {
+        createNewDeploymentDir(mockArn);
+        Deployment first = deployment("gg-id", Deployment.DeploymentType.SHADOW, FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(first);
+
+        assertEquals(1, deploymentDirectoryManager.recordProcessingAttempt(true));
+        assertEquals(2, deploymentDirectoryManager.recordProcessingAttempt(true));
+
+        Deployment redelivered = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(redelivered);
+        assertEquals(2, deploymentDirectoryManager.readDeploymentMetadata().getProcessingAttempts());
+    }
+
+    @Test
+    void GIVEN_interrupted_local_deployment_below_limit_WHEN_assessed_THEN_requeue_it_once() throws Exception {
+        createNewDeploymentDir(mockArn);
+        Deployment local = deployment("local-id", Deployment.DeploymentType.LOCAL, FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(local);
+        deploymentDirectoryManager.recordProcessingAttempt(true);
+
+        assertNull(deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch());
+        assertEquals(local, deploymentDirectoryManager.takeDeploymentToRequeueAtLaunch());
+        assertNull(deploymentDirectoryManager.takeDeploymentToRequeueAtLaunch());
+        assertNull(deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch());
+    }
+
+    @Test
+    void GIVEN_interrupted_cloud_deployment_below_limit_WHEN_assessed_THEN_leave_it_for_cloud_redelivery()
+            throws Exception {
+        createNewDeploymentDir(mockArn);
+        deploymentDirectoryManager.writeDeploymentMetadata(
+                deployment("gg-id", Deployment.DeploymentType.SHADOW, FailureHandlingPolicy.ROLLBACK));
+        deploymentDirectoryManager.recordProcessingAttempt(true);
+
+        assertNull(deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch());
+        assertNull(deploymentDirectoryManager.takeDeploymentToRequeueAtLaunch());
+        assertNull(deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch());
+    }
+
+    @Test
+    void GIVEN_terminal_local_deployment_WHEN_assessed_THEN_do_not_requeue_it() throws Exception {
+        createNewDeploymentDir(mockArn);
+        Deployment local = deployment("local-id", Deployment.DeploymentType.LOCAL, FailureHandlingPolicy.ROLLBACK);
+        local.setProcessingAttempts(1);
+        local.setTerminalOutcome(Deployment.TerminalOutcome.CANCELED);
+        deploymentDirectoryManager.writeDeploymentMetadata(local);
+
+        assertNull(deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch());
+        assertNull(deploymentDirectoryManager.takeDeploymentToRequeueAtLaunch());
+        assertEquals(local, deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch());
+    }
+
+    @Test
+    void GIVEN_snapshot_carried_to_new_deployment_WHEN_metadata_written_THEN_record_snapshot_origin(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, AccessDeniedException.class);
+        Path first = createNewDeploymentDir(mockArn);
+        writeValidSnapshot(first.resolve(ROLLBACK_SNAPSHOT_FILE));
+
+        createNewDeploymentDir(mockArn + "-next");
+        Deployment next = deployment(mockArn + "-next", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(next);
+
+        assertTrue(deploymentDirectoryManager.readDeploymentMetadata().getRollbackSnapshotCarried());
+    }
+
+    @Test
+    void GIVEN_own_snapshot_WHEN_metadata_read_THEN_not_marked_as_carried() throws Exception {
+        Path directory = createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        writeValidSnapshot(directory.resolve(ROLLBACK_SNAPSHOT_FILE));
+
+        assertFalse(Boolean.TRUE.equals(deploymentDirectoryManager.readDeploymentMetadata()
+                .getRollbackSnapshotCarried()));
+        assertFalse(deploymentDirectoryManager.ongoingDeploymentHasAppliedUnverifiedConfig());
+    }
+
+    @Test
+    void GIVEN_own_snapshot_and_prior_applied_attempt_WHEN_checked_THEN_live_config_is_unverified()
+            throws Exception {
+        Path directory = createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        writeValidSnapshot(directory.resolve(ROLLBACK_SNAPSHOT_FILE));
+        deploymentDirectoryManager.recordProcessingAttempt(true);
+
+        assertTrue(deploymentDirectoryManager.ongoingDeploymentHasAppliedUnverifiedConfig());
+    }
+
+    @Test
+    void GIVEN_ongoing_deployment_WHEN_activation_success_is_recorded_THEN_require_matching_id() throws Exception {
+        createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+
+        Deployment differentDelivery = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        differentDelivery.setId("different-external-id");
+        assertFalse(deploymentDirectoryManager.markOngoingDeploymentSuccessfulIfCurrent(differentDelivery));
+        assertNull(deploymentDirectoryManager.readDeploymentMetadata().getTerminalOutcome());
+        assertTrue(deploymentDirectoryManager.markOngoingDeploymentSuccessfulIfCurrent(deployment));
+        assertEquals(Deployment.TerminalOutcome.SUCCESSFUL,
+                deploymentDirectoryManager.readDeploymentMetadata().getTerminalOutcome());
+    }
+
+    @Test
+    void GIVEN_exhausted_terminal_previous_failure_WHEN_same_id_redelivered_THEN_find_terminal_record()
+            throws Exception {
+        createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deployment.setProcessingAttempts(DeploymentDirectoryManager.DEFAULT_MAX_INTERRUPTED_DEPLOYMENT_ATTEMPTS);
+        deployment.setTerminalOutcome(Deployment.TerminalOutcome.INTERRUPTED_RESTORED);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        deploymentDirectoryManager.persistLastFailedDeployment();
+
+        assertEquals(deployment, deploymentDirectoryManager.findTerminalDeployment(deployment));
+        Deployment different = deployment("different-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        assertNull(deploymentDirectoryManager.findTerminalDeployment(different));
+    }
+
+    @Test
+    void GIVEN_exhausted_rollback_deployment_with_valid_snapshot_WHEN_assessed_THEN_restore_and_report_once()
+            throws Exception {
+        Path dir = createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        recordAttempts(DeploymentDirectoryManager.DEFAULT_MAX_INTERRUPTED_DEPLOYMENT_ATTEMPTS);
+        Path snapshot = dir.resolve(ROLLBACK_SNAPSHOT_FILE);
+        writeValidSnapshot(snapshot);
+
+        assertEquals(snapshot, deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch());
+        deploymentDirectoryManager.recordLaunchRestoreSucceeded();
+        Deployment abandoned = deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch();
+        assertEquals(deployment, abandoned);
+        assertEquals(Deployment.TerminalOutcome.INTERRUPTED_RESTORED, abandoned.getTerminalOutcome());
+        assertNull(deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch());
+    }
+
+    @Test
+    void GIVEN_final_attempt_succeeded_before_result_poll_WHEN_assessed_THEN_report_success_without_restore()
+            throws Exception {
+        Path dir = createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        recordAttempts(DeploymentDirectoryManager.DEFAULT_MAX_INTERRUPTED_DEPLOYMENT_ATTEMPTS);
+        writeValidSnapshot(dir.resolve(ROLLBACK_SNAPSHOT_FILE));
+        deploymentDirectoryManager.markOngoingDeploymentTerminal(
+                "gg-id", Deployment.TerminalOutcome.SUCCESSFUL);
+
+        assertNull(deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch());
+        Deployment terminal = deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch();
+        assertEquals(Deployment.TerminalOutcome.SUCCESSFUL, terminal.getTerminalOutcome());
+        assertTrue(Files.isSymbolicLink(deploymentDirectoryManager.getOngoingDir()));
+
+        deploymentDirectoryManager.settleTerminalDeployment(terminal);
+        assertEquals(dir, Files.readSymbolicLink(deploymentDirectoryManager.getPreviousSuccessDir()));
+        assertFalse(Files.exists(deploymentDirectoryManager.getOngoingDir(), LinkOption.NOFOLLOW_LINKS));
+    }
+
+    @Test
+    void GIVEN_exhausted_deployment_without_rollback_WHEN_assessed_THEN_keep_applied_config_and_report() throws Exception {
+        createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.DO_NOTHING);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        recordAttempts(DeploymentDirectoryManager.DEFAULT_MAX_INTERRUPTED_DEPLOYMENT_ATTEMPTS, false);
+
+        assertNull(deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch());
+        Deployment abandoned = deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch();
+        assertEquals(deployment, abandoned);
+        assertEquals(Deployment.TerminalOutcome.INTERRUPTED_ROLLBACK_NOT_REQUESTED,
+                abandoned.getTerminalOutcome());
+    }
+
+    @Test
+    void GIVEN_exhausted_rollback_deployment_with_invalid_snapshot_WHEN_assessed_THEN_report_unusable_snapshot(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, JsonParseException.class);
+        Path dir = createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        recordAttempts(DeploymentDirectoryManager.DEFAULT_MAX_INTERRUPTED_DEPLOYMENT_ATTEMPTS);
+        Files.write(dir.resolve(ROLLBACK_SNAPSHOT_FILE), "not a tlog".getBytes(StandardCharsets.UTF_8));
+
+        assertNull(deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch());
+        Deployment abandoned = deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch();
+        assertEquals(Deployment.TerminalOutcome.INTERRUPTED_UNABLE_TO_ROLLBACK,
+                abandoned.getTerminalOutcome());
+    }
+
+    @Test
+    void GIVEN_bootstrap_deployment_WHEN_assessed_THEN_bootstrap_path_owns_it() throws Exception {
+        Path dir = createNewDeploymentDir(mockArn);
+        deploymentDirectoryManager.writeDeploymentMetadata(
+                deployment("gg-id", Deployment.DeploymentType.SHADOW, FailureHandlingPolicy.ROLLBACK));
+        recordAttempts(DeploymentDirectoryManager.DEFAULT_MAX_INTERRUPTED_DEPLOYMENT_ATTEMPTS);
+        Files.createFile(dir.resolve(BOOTSTRAP_TASK_FILE));
+
+        assertNull(deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch());
+        assertNull(deploymentDirectoryManager.takeDeploymentToRequeueAtLaunch());
+        assertNull(deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch());
+    }
+
+    @Test
+    void GIVEN_existing_valid_snapshot_WHEN_snapshot_requested_again_THEN_keep_original() throws Exception {
+        Path dir = createNewDeploymentDir(mockArn);
+        Path snapshot = dir.resolve(ROLLBACK_SNAPSHOT_FILE);
+        writeValidSnapshot(snapshot);
+        byte[] before = Files.readAllBytes(snapshot);
+
+        deploymentDirectoryManager.takeRollbackSnapshotUnlessPresent();
+
+        assertEquals(new String(before, StandardCharsets.UTF_8),
+                new String(Files.readAllBytes(snapshot), StandardCharsets.UTF_8));
+        verify(kernel, never()).writeEffectiveConfigAsTransactionLog(any());
+    }
+
+    @Test
+    void GIVEN_snapshot_with_version_and_previous_version_WHEN_reading_baseline_THEN_return_both() throws Exception {
+        Path dir = createNewDeploymentDir(mockArn);
+        writeValidSnapshot(dir.resolve(ROLLBACK_SNAPSHOT_FILE));
+
+        Map<String, Set<String>> versions = deploymentDirectoryManager.findRollbackBaselineVersions();
+
+        assertEquals(new HashSet<>(Arrays.asList("1.0.0", "0.9.0")), versions.get("component"));
+    }
+
+    @Test
+    void GIVEN_interrupted_thread_WHEN_validating_snapshot_THEN_valid_file_is_not_rejected() throws Exception {
+        Path dir = createNewDeploymentDir(mockArn);
+        Path snapshot = dir.resolve(ROLLBACK_SNAPSHOT_FILE);
+        writeValidSnapshot(snapshot);
+
+        Thread.currentThread().interrupt();
+        try {
+            assertTrue(ConfigurationReader.validateTlog(snapshot));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void GIVEN_same_deployment_redelivered_WHEN_directory_created_THEN_reuse_snapshot_and_metadata() throws Exception {
+        Path first = createNewDeploymentDir(mockArn);
+        writeValidSnapshot(first.resolve(ROLLBACK_SNAPSHOT_FILE));
+        Path metadata = first.resolve(DEPLOYMENT_METADATA_FILE);
+        Files.write(metadata, "record".getBytes(StandardCharsets.UTF_8));
+
+        Path redelivered = createNewDeploymentDir(mockArn);
+
+        assertEquals(first, redelivered);
+        assertTrue(Files.exists(redelivered.resolve(ROLLBACK_SNAPSHOT_FILE)));
+        assertEquals("record", new String(Files.readAllBytes(metadata), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void GIVEN_different_deployment_supersedes_unfinished_WHEN_directory_created_THEN_carry_snapshot_before_repoint(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, AccessDeniedException.class);
+        Path first = createNewDeploymentDir(mockArn);
+        writeValidSnapshot(first.resolve(ROLLBACK_SNAPSHOT_FILE));
+        String nextArn = mockArn + "-next";
+
+        Path next = createNewDeploymentDir(nextArn);
+
+        assertEquals(next, Files.readSymbolicLink(deploymentDirectoryManager.getOngoingDir()));
+        assertTrue(Files.exists(next.resolve(ROLLBACK_SNAPSHOT_FILE)));
+        assertFalse(Files.exists(first));
+    }
+
+    @Test
+    void GIVEN_atomic_link_repoint_unsupported_WHEN_superseding_THEN_plain_move_repoints_without_delete_window(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, AtomicMoveNotSupportedException.class);
+        createNewDeploymentDir(mockArn);
+        DeploymentDirectoryManager manager = spy(deploymentDirectoryManager);
+        doThrow(new AtomicMoveNotSupportedException("ongoing.new", "ongoing", "test"))
+                .doCallRealMethod().when(manager).moveOngoingLink(any(), anyBoolean());
+
+        Path next = manager.createNewDeploymentDirectory(mockArn + "-next");
+
+        assertEquals(next, Files.readSymbolicLink(manager.getOngoingDir()));
+        verify(manager).moveOngoingLink(any(), eq(true));
+        verify(manager).moveOngoingLink(any(), eq(false));
+    }
+
+    @Test
+    void GIVEN_invalid_snapshot_WHEN_superseding_THEN_retire_it_without_blocking_later_deployments(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, JsonParseException.class);
+        Path first = createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        Files.write(first.resolve(ROLLBACK_SNAPSHOT_FILE), "not a tlog".getBytes(StandardCharsets.UTF_8));
+
+        Path next = createNewDeploymentDir(mockArn + "-next");
+        assertEquals(next, Files.readSymbolicLink(deploymentDirectoryManager.getOngoingDir()));
+        assertEquals(first, Files.readSymbolicLink(deploymentDirectoryManager.getPreviousFailureDir()));
+        assertEquals(Deployment.TerminalOutcome.INTERRUPTED_UNABLE_TO_ROLLBACK,
+                deploymentDirectoryManager.findTerminalDeployment(deployment).getTerminalOutcome());
+        assertEquals(deployment, deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch());
+    }
+
+    @Test
+    void GIVEN_restore_was_selected_WHEN_loading_snapshot_fails_THEN_failure_outcome_is_reported() throws Exception {
+        Path dir = createNewDeploymentDir(mockArn);
+        deploymentDirectoryManager.writeDeploymentMetadata(
+                deployment("gg-id", Deployment.DeploymentType.SHADOW, FailureHandlingPolicy.ROLLBACK));
+        recordAttempts(DeploymentDirectoryManager.DEFAULT_MAX_INTERRUPTED_DEPLOYMENT_ATTEMPTS);
+        writeValidSnapshot(dir.resolve(ROLLBACK_SNAPSHOT_FILE));
+        deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch();
+
+        deploymentDirectoryManager.recordLaunchRestoreFailed();
+
+        assertEquals(Deployment.TerminalOutcome.INTERRUPTED_UNABLE_TO_ROLLBACK,
+                deploymentDirectoryManager.takeDeploymentAbandonedAtLaunch().getTerminalOutcome());
+    }
+
+    @Test
+    void GIVEN_same_id_with_invalid_snapshot_WHEN_terminal_checked_THEN_retire_and_do_not_reapply(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, JsonParseException.class);
+        Path directory = createNewDeploymentDir(mockArn);
+        Deployment deployment = deployment("gg-id", Deployment.DeploymentType.SHADOW,
+                FailureHandlingPolicy.ROLLBACK);
+        deploymentDirectoryManager.writeDeploymentMetadata(deployment);
+        Files.write(directory.resolve(ROLLBACK_SNAPSHOT_FILE), "not a tlog".getBytes(StandardCharsets.UTF_8));
+
+        Deployment terminal = deploymentDirectoryManager.findTerminalDeployment(deployment);
+
+        assertEquals(Deployment.TerminalOutcome.INTERRUPTED_UNABLE_TO_ROLLBACK,
+                terminal.getTerminalOutcome());
+        assertFalse(Files.isSymbolicLink(deploymentDirectoryManager.getOngoingDir()));
+        assertEquals(directory, Files.readSymbolicLink(deploymentDirectoryManager.getPreviousFailureDir()));
+        assertEquals(terminal, deploymentDirectoryManager.findTerminalDeployment(deployment));
+    }
+
+    private void recordAttempts(int attempts) throws IOException {
+        recordAttempts(attempts, true);
+    }
+
+    private void recordAttempts(int attempts, boolean rollbackOnFailure) throws IOException {
+        for (int i = 0; i < attempts; i++) {
+            deploymentDirectoryManager.recordProcessingAttempt(rollbackOnFailure);
+        }
+    }
+
+    private static Deployment deployment(String id, Deployment.DeploymentType type,
+                                         FailureHandlingPolicy failureHandlingPolicy) {
+        DeploymentDocument document = DeploymentDocument.builder().deploymentId(id)
+                .failureHandlingPolicy(failureHandlingPolicy).build();
+        return new Deployment(document, type, id, DEFAULT);
+    }
+
+    private static void writeValidSnapshot(Path path) throws Exception {
+        try (Context context = new Context()) {
+            Configuration configuration = new Configuration(context);
+            configuration.lookup(SERVICES_NAMESPACE_TOPIC, "component", VERSION_CONFIG_KEY).withValue("1.0.0");
+            configuration.lookup(SERVICES_NAMESPACE_TOPIC, "component", PREV_VERSION_CONFIG_KEY).withValue("0.9.0");
+            context.waitForPublishQueueToClear();
+            ConfigurationWriter.dump(configuration, path);
+        }
     }
 
     private Path createNewDeploymentDir(String arn) throws IOException {
