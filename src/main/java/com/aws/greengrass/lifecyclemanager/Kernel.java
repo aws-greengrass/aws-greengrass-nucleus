@@ -302,6 +302,12 @@ public class Kernel {
                 }
                 // fall through to launch kernel
             default:
+                Deployment localDeployment = deploymentDirectoryManager.takeDeploymentToRequeueAtLaunch();
+                if (localDeployment != null) {
+                    context.get(DeploymentQueue.class).offer(localDeployment);
+                    logger.atInfo().kv("deploymentId", localDeployment.getGreengrassDeploymentId())
+                            .log("Re-queueing an interrupted local deployment");
+                }
                 kernelLifecycle.launch();
                 break;
         }
@@ -688,17 +694,19 @@ public class Kernel {
      * @param args CLI args
      * @return Kernel instance
      */
-    @SuppressWarnings("PMD.MissingBreakInSwitch")
+    @SuppressWarnings({"PMD.MissingBreakInSwitch", "PMD.AvoidCatchingGenericException"})
     public Kernel parseArgs(String... args) {
         kernelCommandLine.parseArgs(args);
         config.lookupTopics(SERVICES_NAMESPACE_TOPIC, MAIN_SERVICE_NAME, SERVICE_LIFECYCLE_NAMESPACE_TOPIC);
 
         BootstrapManager bootstrapManager = kernelCommandLine.getBootstrapManager();
         DeploymentDirectoryManager deploymentDirectoryManager = kernelCommandLine.getDeploymentDirectoryManager();
+        deploymentDirectoryManager.resetLaunchRecoveryState();
         KernelAlternatives kernelAlts = context.get(KernelAlternatives.class);
         DeploymentStage stage = kernelAlts.determineDeploymentStage(bootstrapManager, deploymentDirectoryManager);
 
         String configFileName = "";
+        boolean restoringInterruptedDeployment = false;
         switch (stage) {
             case KERNEL_ACTIVATION:
             case BOOTSTRAP:
@@ -733,12 +741,78 @@ public class Kernel {
                 }
                 break;
             default:
-                logger.atInfo().log("No ongoing deployment detected. Proceed as default");
+                // An explicit config is an operator instruction and takes precedence over automatic deployment
+                // recovery. The unfinished deployment stays on disk, so a later ordinary launch can assess it.
+                boolean explicitConfigurationProvided = Utils.isNotEmpty(kernelCommandLine.getProvidedConfigPathName())
+                        || Utils.isNotEmpty(kernelCommandLine.getProvidedInitialConfigPath());
+                if (explicitConfigurationProvided) {
+                    logger.atInfo().log("Explicit configuration provided; not restoring an interrupted deployment");
+                    break;
+                }
+                // A deployment that required no Nucleus restart leaves no kernel-alts state, so this is where an
+                // interrupted one is found: by its ongoing link. If it was interrupted on every allowed attempt,
+                // boot from its rollback snapshot the way the kernel-rollback stage does, before any service starts.
+                Path restoreFrom = deploymentDirectoryManager.assessUnfinishedDeploymentAtLaunch();
+                if (restoreFrom == null) {
+                    logger.atInfo().log("No interrupted deployment needs its rollback configuration restored");
+                } else {
+                    configFileName = restoreFrom.toString();
+                    restoringInterruptedDeployment = true;
+                }
         }
-        if (Utils.isEmpty(configFileName)) {
+        Path restoreTlogBackup = null;
+        boolean restoreTlogOriginallyExisted = false;
+        if (restoringInterruptedDeployment) {
+            Path transactionLogPath = nucleusPaths.configPath().resolve(DEFAULT_CONFIG_TLOG_FILE);
+            restoreTlogBackup = transactionLogPath.resolveSibling(DEFAULT_CONFIG_TLOG_FILE
+                    + ".pre-interrupted-restore");
+            restoreTlogOriginallyExisted = Files.exists(transactionLogPath);
+            try {
+                if (restoreTlogOriginallyExisted) {
+                    Files.copy(transactionLogPath, restoreTlogBackup, REPLACE_EXISTING, COPY_ATTRIBUTES);
+                } else {
+                    Files.deleteIfExists(restoreTlogBackup);
+                }
+            } catch (IOException e) {
+                logger.atError().setCause(e).kv("rollbackConfigFile", configFileName)
+                        .log("Unable to preserve config.tlog before interrupted-deployment restore; "
+                                + "booting the configuration on disk");
+                deploymentDirectoryManager.recordLaunchRestoreFailed();
+                configFileName = "";
+                restoringInterruptedDeployment = false;
+            }
+        }
+        try {
+            if (Utils.isEmpty(configFileName)) {
+                kernelLifecycle.initConfigAndTlog();
+            } else {
+                kernelLifecycle.initConfigAndTlog(configFileName);
+            }
+            if (restoringInterruptedDeployment) {
+                deploymentDirectoryManager.recordLaunchRestoreSucceeded();
+                try {
+                    Files.deleteIfExists(restoreTlogBackup);
+                } catch (IOException e) {
+                    logger.atWarn().setCause(e).kv("backup", restoreTlogBackup)
+                            .log("Unable to delete interrupted-restore config backup");
+                }
+            }
+        } catch (RuntimeException e) {
+            if (!restoringInterruptedDeployment) {
+                throw e;
+            }
+            logger.atError().setCause(e).kv("rollbackConfigFile", configFileName)
+                    .log("Unable to load the rollback snapshot; restoring config.tlog and booting it fresh");
+            deploymentDirectoryManager.recordLaunchRestoreFailed();
+            try {
+                restoreConfigTlogAfterInterruptedRestore(restoreTlogBackup, restoreTlogOriginallyExisted);
+            } catch (IOException restoreError) {
+                e.addSuppressed(restoreError);
+                throw e;
+            }
+            resetConfigurationForLaunchFallback();
+            kernelCommandLine.setProvidedConfigPathName(null);
             kernelLifecycle.initConfigAndTlog();
-        } else {
-            kernelLifecycle.initConfigAndTlog(configFileName);
         }
 
         // Create DeviceConfiguration
@@ -754,6 +828,21 @@ public class Kernel {
         setupProxy();
 
         return this;
+    }
+
+    private void restoreConfigTlogAfterInterruptedRestore(Path backup, boolean originallyExisted) throws IOException {
+        Path transactionLogPath = nucleusPaths.configPath().resolve(DEFAULT_CONFIG_TLOG_FILE);
+        if (originallyExisted) {
+            Files.copy(backup, transactionLogPath, REPLACE_EXISTING, COPY_ATTRIBUTES);
+        } else {
+            Files.deleteIfExists(transactionLogPath);
+        }
+        Files.deleteIfExists(backup);
+    }
+
+    private void resetConfigurationForLaunchFallback() {
+        config = new Configuration(context);
+        context.put(Configuration.class, config);
     }
 
     void initializeNucleusFromRecipe(String nucleusComponentName) {

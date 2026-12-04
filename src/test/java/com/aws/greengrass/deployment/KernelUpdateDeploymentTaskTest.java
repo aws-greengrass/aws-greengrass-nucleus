@@ -34,6 +34,9 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -106,6 +109,7 @@ class KernelUpdateDeploymentTaskTest {
         lenient().doReturn(true).when(greengrassService).shouldAutoStart();
         lenient().doReturn(Arrays.asList(greengrassService).stream().collect(Collectors.toSet())).when(kernel).findAutoStartableServicesToTrack();
         lenient().doNothing().when(componentManager).cleanupStaleVersions();
+        lenient().doReturn(Collections.emptyMap()).when(deploymentDirectoryManager).findRollbackBaselineVersions();
         lenient().doReturn(nucleusPaths).when(kernel).getNucleusPaths();
 
         Topic topic = mock(Topic.class);
@@ -264,7 +268,20 @@ class KernelUpdateDeploymentTaskTest {
         task.cancel();
 
         assertNull(result.get());
-        verify(componentManager).cleanupStaleVersions();
+        verify(componentManager).cleanupStaleVersions(true, null, Collections.emptyMap());
+    }
+
+    @Test
+    void GIVEN_kernel_update_cancelled_with_carried_baseline_WHEN_sweeping_THEN_keep_baseline_versions()
+            throws Exception {
+        Map<String, Set<String>> baseline = Collections.singletonMap("component",
+                Collections.singleton("1.0.0"));
+        doReturn(baseline).when(deploymentDirectoryManager).findRollbackBaselineVersions();
+        Future<DeploymentResult> result = executorService.submit(task);
+        task.cancel();
+
+        assertNull(result.get());
+        verify(componentManager).cleanupStaleVersions(true, null, baseline);
     }
 
     /**
@@ -283,7 +300,7 @@ class KernelUpdateDeploymentTaskTest {
         doAnswer(invocation -> {
             interruptedDuringSweep.set(Thread.currentThread().isInterrupted());
             return null;
-        }).when(componentManager).cleanupStaleVersions();
+        }).when(componentManager).cleanupStaleVersions(true, null, Collections.emptyMap());
 
         // Cancel first, so get() throws CancellationException without touching the flag, then interrupt, the
         // way cancel(true) does. Run call() on this thread so the flag is the one under assertion.
@@ -293,7 +310,7 @@ class KernelUpdateDeploymentTaskTest {
         try {
             assertNull(task.call());
 
-            verify(componentManager).cleanupStaleVersions();
+            verify(componentManager).cleanupStaleVersions(true, null, Collections.emptyMap());
             assertFalse(interruptedDuringSweep.get(), "sweep must not observe the interrupt flag");
             // Reads and clears, so the assertion also keeps the flag off the next test.
             assertTrue(Thread.interrupted(), "interrupt must be restored after the sweep");
