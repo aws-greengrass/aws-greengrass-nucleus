@@ -5,7 +5,6 @@
 
 package com.aws.greengrass.deployment.model;
 
-import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NonNull;
 import lombok.Synchronized;
@@ -14,7 +13,6 @@ import java.util.List;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
-@AllArgsConstructor
 public class DeploymentTaskMetadata {
     // TODO: [P41179644] clean up duplicate information
     @NonNull @Getter
@@ -24,6 +22,25 @@ public class DeploymentTaskMetadata {
     private Future<DeploymentResult> deploymentResultFuture;
     @NonNull @Getter
     private AtomicInteger deploymentAttemptCount;
+    @Getter
+    private volatile boolean carriedRollbackInProgress;
+
+    /**
+     * Construct metadata for a submitted deployment task.
+     *
+     * @param deployment deployment being processed
+     * @param deploymentTask task processing the deployment
+     * @param deploymentResultFuture submitted task future
+     * @param deploymentAttemptCount attempt counter
+     */
+    public DeploymentTaskMetadata(Deployment deployment, DeploymentTask deploymentTask,
+                                  Future<DeploymentResult> deploymentResultFuture,
+                                  AtomicInteger deploymentAttemptCount) {
+        this.deployment = deployment;
+        this.deploymentTask = deploymentTask;
+        this.deploymentResultFuture = deploymentResultFuture;
+        this.deploymentAttemptCount = deploymentAttemptCount;
+    }
 
     /**
      * Construct metadata before the deployment task is submitted to the executor.
@@ -48,6 +65,10 @@ public class DeploymentTaskMetadata {
     @Synchronized
     public Future<DeploymentResult> getDeploymentResultFuture() {
         return deploymentResultFuture;
+    }
+
+    public void setCarriedRollbackInProgress(boolean carriedRollbackInProgress) {
+        this.carriedRollbackInProgress = carriedRollbackInProgress;
     }
 
     public String getDeploymentId() {

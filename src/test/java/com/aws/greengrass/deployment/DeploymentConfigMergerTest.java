@@ -80,6 +80,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.lenient;
@@ -393,6 +394,64 @@ class DeploymentConfigMergerTest {
         merger.mergeInNewConfig(createMockDeployment(doc), new HashMap<>(), System.currentTimeMillis());
 
         verify(updateSystemPolicyService).addUpdateAction(any(), any());
+    }
+
+    @Test
+    void GIVEN_carried_rollback_future_WHEN_start_and_cancel_race_THEN_only_one_claims_ownership() {
+        DeploymentConfigMerger.CarriedRollbackFuture started =
+                new DeploymentConfigMerger.CarriedRollbackFuture();
+        assertTrue(started.claimStart());
+        assertFalse(started.cancel(true));
+
+        DeploymentConfigMerger.CarriedRollbackFuture canceled =
+                new DeploymentConfigMerger.CarriedRollbackFuture();
+        assertTrue(canceled.cancel(true));
+        assertFalse(canceled.claimStart());
+        assertTrue(canceled.isCancelled());
+    }
+
+    @Test
+    void GIVEN_carried_rollback_with_notify_policy_WHEN_started_THEN_register_update_action() throws Throwable {
+        UpdateSystemPolicyService updateSystemPolicyService = mock(UpdateSystemPolicyService.class);
+        when(context.get(UpdateSystemPolicyService.class)).thenReturn(updateSystemPolicyService);
+        DeploymentConfigMerger merger = new DeploymentConfigMerger(kernel, deviceConfiguration, validator,
+                executorService);
+        DeploymentDocument document = new DeploymentDocument();
+        document.setDeploymentId("DeploymentId");
+        document.setComponentUpdatePolicy(new ComponentUpdatePolicy(17, NOTIFY_COMPONENTS));
+        Deployment deployment = createMockDeployment(document);
+        ArgumentCaptor<UpdateAction> actionCaptor = ArgumentCaptor.forClass(UpdateAction.class);
+
+        Future<DeploymentResult> result = merger.rollbackCarriedSnapshot(deployment, new IOException("failure"));
+
+        verify(updateSystemPolicyService).addUpdateAction(eq("DeploymentId"), actionCaptor.capture());
+        verify(executorService, never()).execute(any());
+        assertEquals(17, actionCaptor.getValue().getTimeout());
+        assertEquals("DeploymentId", actionCaptor.getValue().getDeploymentId());
+        assertFalse(actionCaptor.getValue().isGgcRestart());
+        result.cancel(true);
+        actionCaptor.getValue().getAction().run();
+        assertTrue(result.isCancelled());
+    }
+
+    @Test
+    void GIVEN_carried_rollback_skips_notify_WHEN_started_THEN_use_executor_without_policy_action() {
+        UpdateSystemPolicyService updateSystemPolicyService = mock(UpdateSystemPolicyService.class);
+        DeploymentConfigMerger merger = new DeploymentConfigMerger(kernel, deviceConfiguration, validator,
+                executorService);
+        DeploymentDocument document = new DeploymentDocument();
+        document.setDeploymentId("DeploymentId");
+        document.setComponentUpdatePolicy(new ComponentUpdatePolicy(17, SKIP_NOTIFY_COMPONENTS));
+        Deployment deployment = createMockDeployment(document);
+        ArgumentCaptor<Runnable> actionCaptor = ArgumentCaptor.forClass(Runnable.class);
+
+        Future<DeploymentResult> result = merger.rollbackCarriedSnapshot(deployment, new IOException("failure"));
+
+        verify(updateSystemPolicyService, never()).addUpdateAction(any(), any());
+        verify(executorService).execute(actionCaptor.capture());
+        result.cancel(true);
+        actionCaptor.getValue().run();
+        assertTrue(result.isCancelled());
     }
 
     @Test

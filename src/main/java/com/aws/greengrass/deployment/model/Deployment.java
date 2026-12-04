@@ -14,6 +14,7 @@ import lombok.ToString;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 @Getter
 @Setter
@@ -41,6 +42,43 @@ public class Deployment {
     // persist error code stack and error types across restart
     private List<String> errorStack;
     private List<String> errorTypes;
+
+    /**
+     * How many times this deployment has been applied to the device, counted when its merge is about to make
+     * configuration durable. Persisted in the deployment directory so that a deployment interrupted mid-activation
+     * on every allowed attempt can be recognised at launch and the device restored. Absent means never applied.
+     */
+    private Integer processingAttempts;
+
+    /**
+     * Whether this directory's rollback snapshot came from an unfinished earlier deployment rather than from the
+     * live configuration. Live configuration may therefore contain changes that were never verified.
+     */
+    private Boolean rollbackSnapshotCarried;
+
+    /**
+     * The effective rollback decision for an applied attempt, including endpoint-switch deployments which force
+     * rollback even when the document's failure policy is DO_NOTHING.
+     */
+    private Boolean rollbackOnFailure;
+
+    /**
+     * Services which were already broken when this rollback baseline was captured. Snapshot-based rollback must not
+     * treat them as failures introduced by the deployment.
+     */
+    private Set<String> rollbackBaselineBrokenServices;
+
+    /**
+     * A terminal outcome that must remain durable while the deployment directory still holds a rollback baseline,
+     * or while an exhausted status may need to be re-published after reconnect.
+     */
+    private TerminalOutcome terminalOutcome;
+
+    /**
+     * Whether the durable terminal outcome has already been persisted for publication. Kept separately from the
+     * outcome because some terminal deployment directories remain on ongoing as rollback baselines.
+     */
+    private Boolean terminalOutcomeReported;
 
     /**
      * Constructor for regular deployments.
@@ -100,6 +138,15 @@ public class Deployment {
 
     public enum DeploymentType {
         IOT_JOBS, LOCAL, SHADOW
+    }
+
+    public enum TerminalOutcome {
+        SUCCESSFUL,
+        CANCELED,
+        FAILED_UNVERIFIED,
+        INTERRUPTED_RESTORED,
+        INTERRUPTED_ROLLBACK_NOT_REQUESTED,
+        INTERRUPTED_UNABLE_TO_ROLLBACK
     }
 
     public enum DeploymentStage {

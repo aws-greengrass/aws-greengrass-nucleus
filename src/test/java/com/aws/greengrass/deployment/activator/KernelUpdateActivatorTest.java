@@ -110,7 +110,7 @@ class KernelUpdateActivatorTest {
         ignoreExceptionOfType(context, IOException.class);
 
         IOException mockIOE = new IOException();
-        doThrow(mockIOE).when(deploymentDirectoryManager).takeConfigSnapshot(any());
+        doThrow(mockIOE).when(deploymentDirectoryManager).takeRollbackSnapshotUnlessPresent();
         kernelUpdateActivator.activate(newConfig, deployment, System.currentTimeMillis(), totallyCompleteFuture);
         ArgumentCaptor<DeploymentResult> captor = ArgumentCaptor.forClass(DeploymentResult.class);
         verify(totallyCompleteFuture).complete(captor.capture());
