@@ -320,12 +320,15 @@ final class SudoCapabilityDetector {
         logger.atInfo(EVENT_DETECTED).kv("flavor", result.getFlavor()).kv("version", result.getVersion())
                 .kv("path", key.getRealPath()).kv(KEY_ENV_MODE, envMode(capability, mode)).kv(KEY_OVERRIDE, mode)
                 .log("Detected the sudo implementation that starts component processes");
-        if (result.getCapability() == Capability.SUDO_RS_WITHOUT_LIST) {
+        if (capability == Capability.SUDO_RS_WITHOUT_LIST) {
+            // The sudo-rs packages older than 0.2.7 (Ubuntu 24.04, Debian 13) install sudo as /usr/lib/cargo/bin/sudo,
+            // which takes effect when that directory comes first on PATH, so the PATH entry is what to fix
             logger.atError(EVENT_DETECTED).kv("version", result.getVersion()).kv("path", key.getRealPath())
+                    .kv("invocationPath", key.getInvocationPath())
                     .log("sudo-rs " + result.getVersion() + " cannot pass the component environment to components "
                             + "that run as another user. Components that use IPC, TES or Setenv will fail. Upgrade "
-                            + "sudo-rs to 0.2.7 or later, or switch to classic sudo with "
-                            + "`update-alternatives --set sudo /usr/bin/sudo.ws`.");
+                            + "sudo-rs to 0.2.7 or later, or make the first sudo on the PATH of the Greengrass "
+                            + "service a classic sudo.");
         }
     }
 

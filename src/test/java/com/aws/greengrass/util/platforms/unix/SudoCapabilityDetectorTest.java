@@ -224,7 +224,8 @@ class SudoCapabilityDetectorTest {
         List<GreengrassLogMessage> errors = logsAt("ERROR");
         assertThat(errors, hasSize(1));
         assertThat(errors.get(0).getMessage(), containsString("0.2.7"));
-        assertThat(errors.get(0).getMessage(), containsString("update-alternatives --set sudo /usr/bin/sudo.ws"));
+        assertThat(errors.get(0).getMessage(), containsString("first sudo on the PATH of the Greengrass service"));
+        assertThat(errors.get(0).getContexts().get("invocationPath"), is("/usr/bin/sudo"));
         assertThat(detector.useEnvironmentNameList(), is(false));
     }
 
