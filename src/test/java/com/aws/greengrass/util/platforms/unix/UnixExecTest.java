@@ -53,11 +53,11 @@ class UnixExecTest {
         SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
         try (UnixExec exec = new UnixExec()) {
             exec.withExec("echo", "hello").withUser("foo").withGroup("bar");
-            exec.setenv("ANSWER", "42").setenv("SVCUID", "svcuid-secret-value").setenv("PYTHONPATH", "/opt/x/py");
+            exec.setenv("ANSWER", "42").setenv("SVCUID", "svcuid-secret-value");
 
             String[] argv = exec.getCommand();
             List<String> names = listedNames(argv);
-            assertThat(names, hasItems("ANSWER", "SVCUID", "PYTHONPATH"));
+            assertThat(names, hasItems("ANSWER", "SVCUID"));
             // HOME comes from the default environment and PATH is inherited: sudo sets both for the target user
             assertThat(names, not(hasItem("HOME")));
             assertThat(names, not(hasItem("PATH")));
@@ -68,6 +68,24 @@ class UnixExecTest {
             assertThat(Arrays.asList(argv).subList(0, 3), is(Arrays.asList("sudo", "-n", "-H")));
             assertThat(Arrays.asList(argv).subList(argv.length - 7, argv.length),
                     is(Arrays.asList("-u", "foo", "-g", "bar", "--", "echo", "hello")));
+        }
+    }
+
+    @Test
+    void GIVEN_setenv_of_names_classic_sudo_removes_WHEN_getCommand_on_sudo_rs_THEN_not_listed() throws IOException {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.SUDO_RS_WITH_LIST);
+        try (UnixExec exec = new UnixExec()) {
+            exec.withExec("echo", "hello").withUser("foo");
+            // Classic sudo removes these even with -E, so a recipe Setenv of them never reaches the component there
+            exec.setenv("PYTHONPATH", "/opt/x/py").setenv("LD_LIBRARY_PATH", "/opt/x/lib")
+                    .setenv("JAVA_TOOL_OPTIONS", "-Xmx64m").setenv("PATH", "/opt/x/bin:/usr/bin")
+                    .setenv("ANSWER", "42");
+
+            List<String> names = listedNames(exec.getCommand());
+            assertThat(names, hasItem("ANSWER"));
+            for (String removed : Arrays.asList("PYTHONPATH", "LD_LIBRARY_PATH", "JAVA_TOOL_OPTIONS", "PATH")) {
+                assertThat(names, not(hasItem(removed)));
+            }
         }
     }
 

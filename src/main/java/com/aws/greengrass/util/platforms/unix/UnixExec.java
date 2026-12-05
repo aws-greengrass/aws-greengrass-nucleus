@@ -18,7 +18,6 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,18 +37,10 @@ public class UnixExec extends Exec {
     }
 
     private final Lock lock = LockFactory.newReentrantLock(this);
-    // Names set on this command with setenv, as opposed to names inherited from the Nucleus process
-    private final Set<String> explicitEnvironmentNames = new HashSet<>();
 
     UnixExec() {
         super();
         environment = new HashMap<>(defaultEnvironment);
-    }
-
-    @Override
-    public Exec setenv(String key, CharSequence value) {
-        explicitEnvironmentNames.add(key);
-        return super.setenv(key, value);
     }
 
     private static void ensurePresent(String... fns) {
@@ -104,8 +95,7 @@ public class UnixExec extends Exec {
             // The decorator asks for the names only when its command line lists them, so a command that keeps the
             // environment with -E, or that runs without sudo, neither computes them nor warns about a name that a
             // list cannot carry
-            userDecorator.withEnvironmentNames(
-                    () -> SudoEnvironment.namesToPreserve(processEnvironment(), explicitEnvironmentNames, logger));
+            userDecorator.withEnvironmentNames(() -> SudoEnvironment.namesToPreserve(processEnvironment(), logger));
             decorated = userDecorator.decorate(decorated);
         }
         return decorated;

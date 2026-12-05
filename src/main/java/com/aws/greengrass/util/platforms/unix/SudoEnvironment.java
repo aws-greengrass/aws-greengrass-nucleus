@@ -24,9 +24,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * Chooses the environment variable names that a sudo-rs command line lists with {@code --preserve-env=}.
  *
  * <p>sudo-rs ignores {@code -E}, so Nucleus names every variable the component must keep. Only names go on the
- * command line; sudo-rs reads the values from its own environment. Names that Nucleus set on the command (recipe and
- * global Setenv, SVCUID, TES, proxy) are kept as asked. Names only inherited from the Nucleus process are kept only
- * when classic {@code sudo -E} would keep them too, so both implementations hand a component the same inherited
+ * command line; sudo-rs reads the values from its own environment. A name is listed only when classic
+ * {@code sudo -E} would keep that variable, whether Nucleus set it on the command (recipe and global Setenv, SVCUID,
+ * TES, proxy) or inherited it from its own process, so both implementations hand a component the same
  * environment.</p>
  */
 final class SudoEnvironment {
@@ -68,21 +68,16 @@ final class SudoEnvironment {
     /**
      * Names of the variables a sudo-rs command line must list so the command gets its environment.
      *
-     * @param environment   the environment the sudo process receives: the Nucleus process environment overlaid with
-     *                      the variables set on the command
-     * @param explicitNames names set on the command with setenv
-     * @param logger        the component's logger, used to warn once about a name that cannot be listed
+     * @param environment the environment the sudo process receives: the Nucleus process environment overlaid with
+     *                    the variables set on the command
+     * @param logger      the component's logger, used to warn once about a name that cannot be listed
      * @return the names, sorted so the command line is stable
      */
-    static SortedSet<String> namesToPreserve(Map<String, String> environment, Set<String> explicitNames,
-                                             Logger logger) {
+    static SortedSet<String> namesToPreserve(Map<String, String> environment, Logger logger) {
         SortedSet<String> names = new TreeSet<>();
         for (Map.Entry<String, String> entry : environment.entrySet()) {
             String name = entry.getKey();
-            if (name == null || isSetBySudo(name)) {
-                continue;
-            }
-            if (!explicitNames.contains(name) && isDroppedByClassicSudo(name, entry.getValue())) {
+            if (name == null || isSetBySudo(name) || isDroppedByClassicSudo(name, entry.getValue())) {
                 continue;
             }
             if (canBeListed(name)) {
