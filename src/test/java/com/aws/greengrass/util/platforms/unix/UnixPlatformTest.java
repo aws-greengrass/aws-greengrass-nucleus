@@ -103,13 +103,16 @@ class UnixPlatformTest   {
     }
 
     @Test
-    void GIVEN_unknown_sudo_WHEN_decorate_THEN_legacy_argv() {
-        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.UNKNOWN);
-        assertThat(new UnixPlatform.SudoDecorator()
-                        .withUser("foo")
-                        .withEnvironmentNames(() -> Collections.singletonList("SVCUID"))
-                        .decorate(command),
-                is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "--", "echo", "hello", "world")));
+    void GIVEN_unknown_or_unrecognized_sudo_WHEN_decorate_THEN_legacy_argv() {
+        for (SudoCapabilityDetector.Capability capability : Arrays.asList(SudoCapabilityDetector.Capability.UNKNOWN,
+                SudoCapabilityDetector.Capability.UNRECOGNIZED)) {
+            SudoCapabilityDetector.pinCapabilityForTesting(capability);
+            assertThat(capability.name(), new UnixPlatform.SudoDecorator()
+                            .withUser("foo")
+                            .withEnvironmentNames(() -> Collections.singletonList("SVCUID"))
+                            .decorate(command),
+                    is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "--", "echo", "hello", "world")));
+        }
     }
 
     @Test
@@ -213,8 +216,31 @@ class UnixPlatformTest   {
     }
 
     @Test
-    void GIVEN_override_list_on_classic_WHEN_decorate_THEN_preserve_env_list() {
+    void GIVEN_override_list_on_classic_WHEN_decorate_THEN_legacy_argv() {
+        // classic sudo would write the value of every listed variable to its log
         System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "LIST");
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .withEnvironmentNames(() -> Collections.singletonList("SVCUID"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "--", "echo", "hello", "world")));
+    }
+
+    @Test
+    void GIVEN_override_list_and_sudo_without_answer_WHEN_decorate_THEN_legacy_argv() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.UNKNOWN);
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "list");
+        assertThat(new UnixPlatform.SudoDecorator()
+                        .withUser("foo")
+                        .withEnvironmentNames(() -> Collections.singletonList("SVCUID"))
+                        .decorate(command),
+                is(arrayContaining("sudo", "-n", "-E", "-H", "-u", "foo", "--", "echo", "hello", "world")));
+    }
+
+    @Test
+    void GIVEN_override_list_on_unrecognized_sudo_WHEN_decorate_THEN_preserve_env_list() {
+        SudoCapabilityDetector.pinCapabilityForTesting(SudoCapabilityDetector.Capability.UNRECOGNIZED);
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "list");
         assertThat(new UnixPlatform.SudoDecorator()
                         .withUser("foo")
                         .withEnvironmentNames(() -> Collections.singletonList("SVCUID"))
@@ -246,7 +272,8 @@ class UnixPlatformTest   {
             return Collections.singletonList("SVCUID");
         };
         for (SudoCapabilityDetector.Capability capability : Arrays.asList(SudoCapabilityDetector.Capability.CLASSIC,
-                SudoCapabilityDetector.Capability.UNKNOWN, SudoCapabilityDetector.Capability.SUDO_RS_WITHOUT_LIST)) {
+                SudoCapabilityDetector.Capability.UNKNOWN, SudoCapabilityDetector.Capability.UNRECOGNIZED,
+                SudoCapabilityDetector.Capability.SUDO_RS_WITHOUT_LIST)) {
             SudoCapabilityDetector.pinCapabilityForTesting(capability);
             new UnixPlatform.SudoDecorator().withUser("foo").withEnvironmentNames(nameSupplier).decorate(command);
         }

@@ -15,6 +15,7 @@ import com.aws.greengrass.testcommons.testutilities.GGServiceTestUtil;
 import com.aws.greengrass.util.Exec;
 import com.aws.greengrass.util.platforms.Platform;
 import com.aws.greengrass.util.platforms.StubResourceController;
+import com.aws.greengrass.util.platforms.unix.SudoCapabilityTestUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
@@ -352,7 +353,7 @@ class GenericExternalServiceTest extends GGServiceTestUtil {
         ges.runWith = RunWith.builder().user("foo").group("bar").build();
 
         // sudo-rs command line, whatever sudo the test host has
-        System.setProperty("aws.greengrass.sudo.envPreservation", "list");
+        SudoCapabilityTestUtils.pinSudoRs();
         try (Exec exec = ges.addUserGroup(Platform.getInstance().createNewProcessRunner().withExec("echo", "hello"))) {
             exec.setenv("SVCUID", "svcuid-secret-value");
             String[] command = exec.getCommand();
@@ -364,7 +365,7 @@ class GenericExternalServiceTest extends GGServiceTestUtil {
                     contains("-u", "foo", "-g", "bar", "--", "echo", "hello"));
             assertThat(String.join(" ", command), not(containsString("svcuid-secret-value")));
         } finally {
-            System.clearProperty("aws.greengrass.sudo.envPreservation");
+            SudoCapabilityTestUtils.resetSudoDetection();
         }
     }
 

@@ -16,8 +16,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
@@ -37,6 +40,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @ExtendWith({GGExtension.class})
 @DisabledOnOs(OS.WINDOWS)
@@ -82,6 +86,20 @@ class SudoCapabilityDetectorTest {
         return logs.stream().filter(m -> level.equals(m.getLevel())).collect(Collectors.toList());
     }
 
+    // Warnings that the list override was ignored
+    private List<GreengrassLogMessage> ignoredListWarnings() {
+        return logsAt("WARN").stream().filter(m -> "list".equals(m.getContexts().get("override")))
+                .collect(Collectors.toList());
+    }
+
+    // A stand-in for sudo: a shell script with these lines
+    private static Path fakeSudo(Path dir, String... scriptLines) throws IOException {
+        Path sudo = dir.resolve("sudo");
+        Files.write(sudo, ("#!/bin/sh\n" + String.join("\n", scriptLines) + "\n").getBytes(StandardCharsets.UTF_8));
+        assertThat(sudo.toFile().setExecutable(true), is(true));
+        return sudo;
+    }
+
     @Test
     void GIVEN_classic_version_lines_WHEN_parse_THEN_classic() {
         for (String line : new String[]{"Sudo version 1.9.17p2", "Sudo version 1.8.20p2", "Sudo version 1.9.15p5"}) {
@@ -107,12 +125,19 @@ class SudoCapabilityDetectorTest {
     }
 
     @Test
-    void GIVEN_unrecognized_output_WHEN_parse_THEN_unknown() {
-        for (String line : new String[]{"", "garbage", "Sudo version x.y", "sudo-rs", "sudo-rs abc",
-                "doas 6.8", "sudo-rs 99999999999.0.0"}) {
-            assertThat(line, SudoCapabilityDetector.parse(line).getCapability(), is(Capability.UNKNOWN));
+    void GIVEN_unrecognized_output_WHEN_parse_THEN_unrecognized() {
+        for (String line : new String[]{"garbage", "Sudo version x.y", "sudo-rs", "sudo-rs abc", "doas 6.8",
+                "sudo-rs 99999999999.0.0", "sudo-rs version 2.0"}) {
+            assertThat(line, SudoCapabilityDetector.parse(line).getCapability(), is(Capability.UNRECOGNIZED));
         }
-        assertThat(SudoCapabilityDetector.parse(null).getCapability(), is(Capability.UNKNOWN));
+    }
+
+    @Test
+    void GIVEN_no_output_WHEN_parse_THEN_unknown_and_retried() {
+        for (String line : new String[]{null, "", "   "}) {
+            assertThat(line, SudoCapabilityDetector.parse(line).getCapability(), is(Capability.UNKNOWN));
+            assertThat(line, SudoCapabilityDetector.parse(line).isRetryable(), is(true));
+        }
     }
 
     @Test
@@ -181,11 +206,11 @@ class SudoCapabilityDetectorTest {
     }
 
     @Test
-    void GIVEN_unrecognized_output_WHEN_detect_THEN_unknown_kept_for_that_binary_and_warned_once() {
+    void GIVEN_unrecognized_output_WHEN_detect_THEN_unrecognized_kept_for_that_binary_and_warned_once() {
         versionLine.set("something else 1.0");
-        assertThat(detector.detect(), is(Capability.UNKNOWN));
+        assertThat(detector.detect(), is(Capability.UNRECOGNIZED));
         now.addAndGet(TimeUnit.MINUTES.toMillis(10));
-        assertThat(detector.detect(), is(Capability.UNKNOWN));
+        assertThat(detector.detect(), is(Capability.UNRECOGNIZED));
         assertThat(probes.get(), is(1));
         assertThat(logsAt("WARN"), hasSize(1));
         assertThat(logsAt("WARN").get(0).getContexts().get("detail"), is("something else 1.0"));
@@ -226,14 +251,54 @@ class SudoCapabilityDetectorTest {
     }
 
     @Test
-    void GIVEN_override_property_WHEN_useEnvironmentNameList_THEN_override_applied_without_probe() {
+    void GIVEN_override_all_WHEN_useEnvironmentNameList_THEN_E_without_probe() {
         System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "all");
         assertThat(detector.useEnvironmentNameList(), is(false));
-        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, " List ");
-        binary.set(CLASSIC);
-        versionLine.set("Sudo version 1.9.17p2");
-        assertThat(detector.useEnvironmentNameList(), is(true));
         assertThat(probes.get(), is(0));
+    }
+
+    @Test
+    void GIVEN_override_list_and_sudo_that_is_not_classic_WHEN_useEnvironmentNameList_THEN_name_list() {
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, " List ");
+        assertThat(detector.useEnvironmentNameList(), is(true));
+        // the case the override is for: a sudo that ignores -E, with a version line this class does not know
+        binary.set(new BinaryKey(SUDO, Paths.get("/opt/other/sudo"), 5_000L, 6_000L));
+        versionLine.set("sudo-rs version 2.0");
+        assertThat(detector.useEnvironmentNameList(), is(true));
+        binary.set(new BinaryKey(SUDO, Paths.get("/opt/old/sudo"), 7_000L, 8_000L));
+        versionLine.set("sudo-rs 0.2.5");
+        assertThat(detector.useEnvironmentNameList(), is(true));
+        assertThat(ignoredListWarnings(), hasSize(0));
+    }
+
+    @Test
+    void GIVEN_override_list_on_classic_sudo_WHEN_useEnvironmentNameList_THEN_E_and_one_warning() {
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "list");
+        binary.set(CLASSIC);
+        versionLine.set("Sudo version 1.9.15p5");
+        assertThat(detector.useEnvironmentNameList(), is(false));
+        assertThat(detector.useEnvironmentNameList(), is(false));
+        List<GreengrassLogMessage> warnings = ignoredListWarnings();
+        assertThat(warnings, hasSize(1));
+        assertThat(warnings.get(0).getContexts().get("capability"), is("CLASSIC"));
+        assertThat(warnings.get(0).getMessage(), containsString("classic sudo writes the value"));
+        assertThat(logsAt("INFO").get(0).getContexts().get("envMode"), is("all"));
+    }
+
+    @Test
+    void GIVEN_override_list_and_no_answer_from_sudo_WHEN_useEnvironmentNameList_THEN_E_until_sudo_answers() {
+        System.setProperty(SudoCapabilityDetector.ENV_PRESERVATION_PROPERTY, "list");
+        probeFailure.set(new IOException("sudo -V did not finish within 5 seconds"));
+        assertThat(detector.useEnvironmentNameList(), is(false));
+        binary.set(null);
+        assertThat(detector.useEnvironmentNameList(), is(false));
+        assertThat(ignoredListWarnings(), hasSize(1));
+        assertThat(ignoredListWarnings().get(0).getContexts().get("capability"), is("UNKNOWN"));
+
+        binary.set(SUDO_RS);
+        probeFailure.set(null);
+        now.addAndGet(TimeUnit.MINUTES.toMillis(6));
+        assertThat(detector.useEnvironmentNameList(), is(true));
     }
 
     @Test
@@ -252,6 +317,38 @@ class SudoCapabilityDetectorTest {
         binary.set(CLASSIC);
         versionLine.set("Sudo version 1.9.17p2");
         assertThat(detector.useEnvironmentNameList(), is(false));
+    }
+
+    @Test
+    void GIVEN_sudo_prints_a_warning_before_its_version_WHEN_readVersionLine_THEN_version_line(@TempDir Path dir)
+            throws Exception {
+        Path sudo = fakeSudo(dir, "echo 'sudo: unable to resolve host box: Name or service not known' >&2",
+                "echo 'Sudo version 1.9.15p5'", "echo 'Sudoers policy plugin version 1.9.15p5'");
+        String line = SudoCapabilityDetector.readVersionLine(sudo);
+        assertThat(line, is("Sudo version 1.9.15p5"));
+        assertThat(SudoCapabilityDetector.parse(line).getCapability(), is(Capability.CLASSIC));
+    }
+
+    @Test
+    void GIVEN_output_without_a_version_line_WHEN_readVersionLine_THEN_first_line(@TempDir Path dir)
+            throws Exception {
+        Path sudo = fakeSudo(dir, "echo 'doas 6.8'", "echo 'more output'");
+        assertThat(SudoCapabilityDetector.readVersionLine(sudo), is("doas 6.8"));
+    }
+
+    @Test
+    void GIVEN_sudo_that_does_not_finish_WHEN_readVersionLine_THEN_failure_after_the_timeout(@TempDir Path dir)
+            throws Exception {
+        Path sudo = fakeSudo(dir, "exec sleep 30");
+        IOException e = assertThrows(IOException.class, () -> SudoCapabilityDetector.readVersionLine(sudo, 1));
+        assertThat(e.getMessage(), containsString("did not finish within 1 seconds"));
+    }
+
+    @Test
+    void GIVEN_sudo_that_exits_non_zero_WHEN_readVersionLine_THEN_failure(@TempDir Path dir) throws Exception {
+        Path sudo = fakeSudo(dir, "echo 'sudo: /etc/sudo.conf is world writable' >&2", "exit 1");
+        IOException e = assertThrows(IOException.class, () -> SudoCapabilityDetector.readVersionLine(sudo));
+        assertThat(e.getMessage(), containsString("exited with 1"));
     }
 
     @Test
