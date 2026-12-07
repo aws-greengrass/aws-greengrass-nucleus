@@ -66,14 +66,17 @@ import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionWithMessageSubstring;
 import static com.aws.greengrass.testcommons.testutilities.SudoUtil.assumeCanSudoShell;
 import static com.aws.greengrass.testcommons.testutilities.TestUtils.createCloseableLogListener;
+import static com.aws.greengrass.util.platforms.unix.UnixPlatform.STDERR;
 import static com.aws.greengrass.util.platforms.unix.UnixPlatform.STDOUT;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.io.FileMatchers.anExistingFile;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -637,6 +640,46 @@ class GenericExternalServiceIntegTest extends BaseITCase {
             assertThat(Files.getOwner(installedFile).getName(), is(expectedInstallUser));
             assertThat(Files.getOwner(runFile).getName(), is(expectedRunUser));
         }
+    }
+
+    @EnabledOnOs({OS.LINUX})
+    @Test
+    void GIVEN_service_runs_as_another_user_WHEN_steps_run_through_sudo_THEN_it_gets_the_classic_sudo_environment()
+            throws Exception {
+        assumeTrue("root".equals(SystemUtils.USER_NAME), "test must run as root to start services as another user");
+
+        // Each lifecycle step prints one ENVCHECK line, see config_run_with_user_env.yaml
+        List<String> envChecks = new CopyOnWriteArrayList<>();
+        List<String> stderr = new CopyOnWriteArrayList<>();
+        CountDownLatch bothSteps = new CountDownLatch(2);
+        try (AutoCloseable l = createCloseableLogListener((m) -> {
+            String message = m.getMessage();
+            if (message == null) {
+                return;
+            }
+            if (STDOUT.equals(m.getEventType()) && message.startsWith("ENVCHECK ")) {
+                envChecks.add(message);
+                bothSteps.countDown();
+            } else if (STDERR.equals(m.getEventType())) {
+                stderr.add(message);
+            }
+        })) {
+            ConfigPlatformResolver.initKernelWithMultiPlatformConfig(kernel,
+                    getClass().getResource("config_run_with_user_env.yaml"));
+            // skip when running as a user that cannot sudo to shell
+            assumeCanSudoShell(kernel);
+            kernel.launch();
+
+            assertTrue(bothSteps.await(30, TimeUnit.SECONDS), "install and run steps reported their environment");
+        }
+
+        // Classic sudo -E and the sudo-rs name list must hand the component the same environment: Setenv values,
+        // SVCUID and the IPC socket arrive, sudo sets HOME for the target user, and a name classic sudo removes
+        // stays removed
+        String expected = " user=nobody recipe=recipe-42 svcuid=set socket=set pythonpath=missing home=match";
+        assertThat(envChecks, containsInAnyOrder("ENVCHECK stepvar=step-install" + expected,
+                "ENVCHECK stepvar=step-run" + expected));
+        assertThat(stderr, not(hasItem(containsString("preserving the entire environment is not supported"))));
     }
 
     @EnabledOnOs({OS.LINUX})
