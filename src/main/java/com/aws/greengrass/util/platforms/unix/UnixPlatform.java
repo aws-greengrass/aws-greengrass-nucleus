@@ -40,9 +40,11 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -331,7 +333,8 @@ public class UnixPlatform extends Platform {
             throws IOException, InterruptedException {
         String[] cmd = {"kill", "-" + (force ? SIGKILL : SIGTERM), Integer.toString(pid)};
         if (decorator != null) {
-            cmd = decorator.decorate(cmd);
+            // kill needs no component environment, so do not reuse the step's list of variable names
+            cmd = getUserDecorator().withUser(decorator.getUser()).withGroup(decorator.getGroup()).decorate(cmd);
         }
         logger.atDebug().log("Killing pid {} with signal {} using {}", pid,
                 force ? SIGKILL : SIGTERM, String.join(" ", cmd));
@@ -775,9 +778,16 @@ public class UnixPlatform extends Platform {
 
     /**
      * Decorator for running a command as a different user/group with `sudo`.
+     *
+     * <p>Classic sudo keeps the environment with {@code -E}. sudo-rs ignores {@code -E}, so on sudo-rs 0.2.7 or
+     * later the command line lists the names of the variables to keep with {@code --preserve-env=} instead. Values
+     * stay in the environment of the sudo process and never appear on its command line, which other local users can
+     * read.</p>
      */
     @NoArgsConstructor
     public static class SudoDecorator extends UserDecorator {
+        private static final SudoCapabilityDetector SUDO_CAPABILITY = SudoCapabilityDetector.createDefault();
+
         @Override
         public String[] decorate(String... command) {
             // do nothing if no user set
@@ -801,27 +811,31 @@ public class UnixPlatform extends Platform {
                 return command;
             }
 
-            int size = (group == null) ? 7 : 9;
-            String[] ret = new String[command.length + size];
-            ret[0] = "sudo";
-            ret[1] = "-n";  // don't prompt for password
-            ret[2] = "-E";  // pass env vars through
-            ret[3] = "-H";  // set $HOME
-            ret[4] = "-u";  // set user
-            if (user.chars().allMatch(Character::isDigit)) {
-                user = "#" + user;
+            List<String> ret = new ArrayList<>(command.length + 10);
+            ret.add("sudo");
+            ret.add("-n");  // don't prompt for password
+            if (SUDO_CAPABILITY.useEnvironmentNameList()) {
+                ret.add("-H");  // set $HOME
+                // name each env var to pass through, sudo-rs does not support -E
+                ret.addAll(SudoEnvironment.preserveEnvArguments(getEnvironmentNames()));
+            } else {
+                ret.add("-E");  // pass env vars through
+                ret.add("-H");  // set $HOME
             }
-            ret[5] = user;
+            ret.add("-u");  // set user
+            ret.add(withIdPrefix(user));
             if (group != null) {
-                ret[6] = "-g"; // set group
-                if (group.chars().allMatch(Character::isDigit)) {
-                    group = "#" + group;
-                }
-                ret[7] = group;
+                ret.add("-g"); // set group
+                ret.add(withIdPrefix(group));
             }
-            ret[size - 1] = "--";
-            System.arraycopy(command, 0, ret, size, command.length);
-            return ret;
+            ret.add("--");
+            ret.addAll(Arrays.asList(command));
+            return ret.toArray(new String[0]);
+        }
+
+        // sudo reads a numeric user or group as an id only with a '#' prefix
+        private static String withIdPrefix(String id) {
+            return id.chars().allMatch(Character::isDigit) ? "#" + id : id;
         }
     }
 }
