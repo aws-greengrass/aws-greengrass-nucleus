@@ -24,6 +24,7 @@ import com.aws.greengrass.mqttclient.v5.QOS;
 import com.aws.greengrass.mqttclient.v5.Subscribe;
 import com.aws.greengrass.mqttclient.v5.SubscribeResponse;
 import com.aws.greengrass.mqttclient.v5.Unsubscribe;
+import com.aws.greengrass.mqttclient.v5.UnsubscribeResponse;
 import com.aws.greengrass.security.SecurityService;
 import com.aws.greengrass.testcommons.testutilities.GGExtension;
 import com.aws.greengrass.testcommons.testutilities.TestUtils;
@@ -526,6 +527,82 @@ class MqttClientTest {
 
         // Compensating unsubscribe should have fired
         verify(iClient1).unsubscribe("A/B/C");
+    }
+
+    @Test
+    void GIVEN_cloud_unsubscribe_in_flight_WHEN_subscribe_same_topic_THEN_subscribes_again_after_unsuback()
+            throws MqttRequestException {
+        MqttClient client = spy(new MqttClient(deviceConfiguration, (c) -> builder, ses, executorService, kernel));
+        AwsIotMqttClient iClient1 = mock(AwsIotMqttClient.class);
+        when(iClient1.connect()).thenReturn(CompletableFuture.completedFuture(true));
+        when(iClient1.subscribe(any())).thenReturn(
+                CompletableFuture.completedFuture(new SubscribeResponse(null, QOS.AT_LEAST_ONCE.getValue(), null)));
+        CompletableFuture<UnsubscribeResponse> unsubAckFuture = new CompletableFuture<>();
+        when(iClient1.unsubscribe(any())).thenReturn(unsubAckFuture)
+                .thenReturn(CompletableFuture.completedFuture(null));
+        when(client.getNewMqttClient()).thenReturn(iClient1);
+
+        Consumer<Publish> callback1 = (m) -> {};
+        Consumer<Publish> callback2 = (m) -> {};
+        client.subscribe(Subscribe.builder().topic("A/B/C").qos(QOS.AT_LEAST_ONCE).callback(callback1).build())
+                .join();
+        verify(iClient1, times(1)).subscribe(any());
+
+        // Last subscriber goes away, cloud unsubscribe is sent but not yet acknowledged
+        client.unsubscribe(Unsubscribe.builder().topic("A/B/C").subscriptionCallback(callback1).build());
+        verify(iClient1, times(1)).unsubscribe("A/B/C");
+
+        // A new subscriber for the same topic arrives before the UNSUBACK. It must not reuse the cloud
+        // subscription which is being removed.
+        CompletableFuture<SubscribeResponse> subFuture2 = client.subscribe(
+                Subscribe.builder().topic("A/B/C").qos(QOS.AT_LEAST_ONCE).callback(callback2).build());
+        assertFalse(subFuture2.isDone());
+        verify(iClient1, times(1)).subscribe(any());
+
+        // Once the unsubscribe completes, the topic is subscribed again in the cloud
+        unsubAckFuture.complete(new UnsubscribeResponse(null, null, null));
+        subFuture2.join();
+        verify(iClient1, times(2)).subscribe(any());
+
+        // The topic is tracked again, so removing the new subscriber unsubscribes it from the cloud
+        client.unsubscribe(Unsubscribe.builder().topic("A/B/C").subscriptionCallback(callback2).build());
+        verify(iClient1, times(2)).unsubscribe("A/B/C");
+    }
+
+    @Test
+    void GIVEN_cancelled_in_flight_subscribe_WHEN_other_subscriber_needs_topic_THEN_no_compensating_unsubscribe()
+            throws MqttRequestException {
+        MqttClient client = spy(new MqttClient(deviceConfiguration, (c) -> builder, ses, executorService, kernel));
+        AwsIotMqttClient iClient1 = mock(AwsIotMqttClient.class);
+        when(iClient1.connect()).thenReturn(CompletableFuture.completedFuture(true));
+        CompletableFuture<SubscribeResponse> brokerSubFuture1 = new CompletableFuture<>();
+        CompletableFuture<SubscribeResponse> brokerSubFuture2 = new CompletableFuture<>();
+        when(iClient1.subscribe(any())).thenReturn(brokerSubFuture1).thenReturn(brokerSubFuture2);
+        lenient().when(iClient1.unsubscribe(any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(client.getNewMqttClient()).thenReturn(iClient1);
+
+        Consumer<Publish> callback1 = (m) -> {};
+        Consumer<Publish> callback2 = (m) -> {};
+        CompletableFuture<SubscribeResponse> subFuture1 = client.subscribe(
+                Subscribe.builder().topic("A/B/C").qos(QOS.AT_LEAST_ONCE).callback(callback1).build());
+
+        // First subscriber goes away while its SUBSCRIBE is in flight, and a new subscriber for the same topic
+        // subscribes before the first SUBACK arrives
+        client.unsubscribe(Unsubscribe.builder().topic("A/B/C").subscriptionCallback(callback1).build());
+        CompletableFuture<SubscribeResponse> subFuture2 = client.subscribe(
+                Subscribe.builder().topic("A/B/C").qos(QOS.AT_LEAST_ONCE).callback(callback2).build());
+
+        brokerSubFuture1.complete(new SubscribeResponse(null, QOS.AT_LEAST_ONCE.getValue(), null));
+        subFuture1.join();
+        brokerSubFuture2.complete(new SubscribeResponse(null, QOS.AT_LEAST_ONCE.getValue(), null));
+        subFuture2.join();
+
+        // The second subscriber still needs the topic, so the cancelled subscription must not be undone
+        verify(iClient1, never()).unsubscribe(any());
+
+        // Once the second subscriber goes away too, the topic is unsubscribed from the cloud
+        client.unsubscribe(Unsubscribe.builder().topic("A/B/C").subscriptionCallback(callback2).build());
+        verify(iClient1, times(1)).unsubscribe("A/B/C");
     }
 
     @Test
