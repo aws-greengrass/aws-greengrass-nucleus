@@ -65,6 +65,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import static com.aws.greengrass.componentmanager.KernelConfigResolver.CONFIGURATION_CONFIG_KEY;
@@ -74,6 +75,7 @@ import static com.aws.greengrass.lifecyclemanager.KernelCommandLine.MAIN_SERVICE
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionOfType;
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionUltimateCauseWithMessage;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalMatchers.not;
@@ -744,6 +746,77 @@ class KernelLifecycleTest {
         kernelLifecycle.shutdown();
 
         verify(mockKernel).orderedDependencies();
+    }
+
+    @Test
+    void GIVEN_shutdown_thread_interrupted_by_executor_shutdown_WHEN_shutdown_THEN_context_closed_and_flag_restored()
+            throws Exception {
+        doReturn(Collections.emptyList()).when(mockKernel).orderedDependencies();
+        // A real executor, so awaitTermination() throws if the interrupt is still set.
+        executorService = Executors.newSingleThreadExecutor();
+        when(mockContext.get(eq(ExecutorService.class))).thenReturn(executorService);
+        // Simulate shutdownNow() interrupting the calling thread while it waits on the publish queue.
+        // The executor is left running, so awaitTermination() actually waits.
+        doAnswer(invocation -> {
+            Thread.currentThread().interrupt();
+            return new InterruptedException();
+        }).when(mockContext).runOnPublishQueueAndWait(any());
+
+        try {
+            kernelLifecycle.shutdown(1);
+            assertTrue(Thread.currentThread().isInterrupted());
+            verify(mockContext).close();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void GIVEN_thread_already_interrupted_WHEN_softShutdown_THEN_runs_uninterrupted_and_flag_restored() {
+        GreengrassService service = mock(GreengrassService.class);
+        doReturn(CompletableFuture.completedFuture(null)).when(service).close();
+        doReturn(Collections.singletonList(service)).when(mockKernel).orderedDependencies();
+        AtomicBoolean interruptedDuringDrain = new AtomicBoolean(true);
+        AtomicBoolean interruptedDuringConfigWrite = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            interruptedDuringDrain.set(Thread.currentThread().isInterrupted());
+            return null;
+        }).when(mockContext).waitForPublishQueueToClear();
+        doAnswer(invocation -> {
+            interruptedDuringConfigWrite.set(Thread.currentThread().isInterrupted());
+            return null;
+        }).when(mockKernel).writeEffectiveConfig();
+
+        Thread.currentThread().interrupt();
+        try {
+            kernelLifecycle.softShutdown(1);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertFalse(interruptedDuringDrain.get());
+        assertFalse(interruptedDuringConfigWrite.get());
+    }
+
+    @Test
+    void GIVEN_thread_already_interrupted_WHEN_shutdown_THEN_executor_shutdown_waited_and_flag_restored()
+            throws Exception {
+        doReturn(Collections.emptyList()).when(mockKernel).orderedDependencies();
+        AtomicBoolean interruptedDuringExecutorShutdown = new AtomicBoolean(true);
+        doAnswer(invocation -> {
+            interruptedDuringExecutorShutdown.set(Thread.currentThread().isInterrupted());
+            return null;
+        }).when(mockContext).runOnPublishQueueAndWait(any());
+
+        Thread.currentThread().interrupt();
+        try {
+            kernelLifecycle.shutdown(1);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertFalse(interruptedDuringExecutorShutdown.get());
+        verify(mockContext).close();
     }
 
     @Test

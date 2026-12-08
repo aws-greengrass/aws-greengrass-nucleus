@@ -296,6 +296,8 @@ public class Context implements Closeable {
             try {
                 ready.await();
             } catch (InterruptedException ex) {
+                // Restore the flag so callers that ignore the return value still see the interrupt.
+                Thread.currentThread().interrupt();
                 ret.set(ex);
             }
         }
@@ -307,7 +309,9 @@ public class Context implements Closeable {
         // Run on the publish queue until it is empty. When the queue is empty that doesn't mean that
         // all jobs have finished processing though, so we run it once again at the end.
         do {
-            runOnPublishQueueAndWait(doNothing);
+            if (runOnPublishQueueAndWait(doNothing) instanceof InterruptedException) {
+                return;
+            }
         } while (!serialized.isEmpty());
         runOnPublishQueueAndWait(doNothing);
     }
