@@ -331,6 +331,16 @@ class SudoCapabilityDetectorTest {
     }
 
     @Test
+    void GIVEN_sudo_rs_that_prints_its_version_to_stderr_WHEN_readVersionLine_THEN_version_line(@TempDir Path dir)
+            throws Exception {
+        // sudo-rs 0.2.8 (Ubuntu 25.10) and 0.2.5 (Debian 13) print the sudo -V line to stderr; 0.2.13 uses stdout
+        Path sudo = fakeSudo(dir, "echo 'sudo-rs 0.2.8' >&2");
+        String line = SudoCapabilityDetector.readVersionLine(sudo);
+        assertThat(line, is("sudo-rs 0.2.8"));
+        assertThat(SudoCapabilityDetector.parse(line).getCapability(), is(Capability.SUDO_RS_WITH_LIST));
+    }
+
+    @Test
     void GIVEN_output_without_a_version_line_WHEN_readVersionLine_THEN_first_line(@TempDir Path dir)
             throws Exception {
         Path sudo = fakeSudo(dir, "echo 'doas 6.8'", "echo 'more output'");
