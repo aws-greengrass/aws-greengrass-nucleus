@@ -9,6 +9,7 @@ package com.aws.greengrass.deployment;
 import com.aws.greengrass.config.Topics;
 import com.aws.greengrass.dependency.Context.Value;
 import com.aws.greengrass.dependency.State;
+import com.aws.greengrass.deployment.activator.DefaultActivator;
 import com.aws.greengrass.deployment.activator.DeploymentActivator;
 import com.aws.greengrass.deployment.activator.DeploymentActivatorFactory;
 import com.aws.greengrass.deployment.activator.KernelUpdateActivator;
@@ -120,6 +121,19 @@ public class DeploymentConfigMerger {
         }
 
         return totallyCompleteFuture;
+    }
+
+    /**
+     * Restore a carried rollback baseline when a deployment fails before it reaches normal activation.
+     *
+     * @param deployment deployment whose carried baseline must be restored
+     * @param failureCause failure that prevented activation
+     * @return rollback result
+     * @throws InterruptedException if rollback is interrupted
+     */
+    public DeploymentResult rollbackCarriedSnapshot(Deployment deployment, Throwable failureCause)
+            throws InterruptedException {
+        return new DefaultActivator(kernel).rollbackCarriedSnapshot(deployment, failureCause);
     }
 
     private void updateActionForDeployment(Map<String, Object> newConfig, Deployment deployment,

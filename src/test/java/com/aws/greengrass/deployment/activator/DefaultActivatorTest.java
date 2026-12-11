@@ -10,6 +10,7 @@ import com.aws.greengrass.config.ConfigurationReader;
 import com.aws.greengrass.config.UpdateBehaviorTree;
 import com.aws.greengrass.dependency.Crashable;
 import com.aws.greengrass.dependency.Context;
+import com.aws.greengrass.deployment.DeploymentConfigMerger;
 import com.aws.greengrass.deployment.DeploymentDirectoryManager;
 import com.aws.greengrass.deployment.EndpointSwitchState;
 import com.aws.greengrass.deployment.exceptions.ServiceUpdateException;
@@ -25,9 +26,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.ExtensionContext;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.IOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -35,16 +39,25 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.aws.greengrass.lifecyclemanager.GreengrassService.SERVICES_NAMESPACE_TOPIC;
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionOfType;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -65,6 +78,8 @@ class DefaultActivatorTest {
     DeploymentDirectoryManager deploymentDirectoryManager;
     @Mock
     EndpointSwitchState endpointSwitchState;
+    @Mock
+    KernelLifecycle kernelLifecycle;
 
     DefaultActivator defaultActivator;
 
@@ -72,6 +87,8 @@ class DefaultActivatorTest {
     void beforeEach() {
         doReturn(deploymentDirectoryManager).when(context).get(DeploymentDirectoryManager.class);
         lenient().doReturn(endpointSwitchState).when(context).get(EndpointSwitchState.class);
+        lenient().doReturn(kernelLifecycle).when(context).get(KernelLifecycle.class);
+        lenient().doReturn(new AtomicBoolean(false)).when(kernelLifecycle).getIsShutdownInitiated();
         doReturn(context).when(kernel).getContext();
         lenient().doReturn(config).when(kernel).getConfig();
         lenient().doReturn(Collections.emptyList()).when(kernel).orderedDependencies();
@@ -81,15 +98,238 @@ class DefaultActivatorTest {
     @Test
     void GIVEN_endpoint_switch_with_DO_NOTHING_WHEN_activate_THEN_snapshot_taken() throws Exception {
         when(endpointSwitchState.isEndpointSwitchDeployment("testId")).thenReturn(true);
-        Path snapshotPath = mock(Path.class);
-        when(deploymentDirectoryManager.getSnapshotFilePath()).thenReturn(snapshotPath);
 
         CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
 
         defaultActivator.activate(createNewConfig(), createDeployment(FailureHandlingPolicy.DO_NOTHING),
                 System.currentTimeMillis(), future);
 
-        verify(deploymentDirectoryManager).takeConfigSnapshot(snapshotPath);
+        verify(deploymentDirectoryManager).takeRollbackSnapshotUnlessPresent();
+        verify(deploymentDirectoryManager).recordProcessingAttempt(true);
+        InOrder order = inOrder(deploymentDirectoryManager);
+        order.verify(deploymentDirectoryManager).takeRollbackSnapshotUnlessPresent();
+        order.verify(deploymentDirectoryManager).recordProcessingAttempt(true);
+    }
+
+    @Test
+    void GIVEN_recorded_deployment_WHEN_activation_succeeds_THEN_mark_success_before_completing_future()
+            throws Exception {
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+        Deployment deployment = createDeployment(FailureHandlingPolicy.ROLLBACK);
+        doAnswer(invocation -> {
+            assertFalse(future.isDone(), "success must be durable before the task result is visible");
+            return Deployment.TerminalOutcome.SUCCESSFUL;
+        }).when(deploymentDirectoryManager).markOngoingDeploymentTerminalIfCurrent(
+                deployment, Deployment.TerminalOutcome.SUCCESSFUL);
+
+        defaultActivator.activate(createNewConfig(), deployment,
+                System.currentTimeMillis(), future);
+
+        assertEquals(DeploymentResult.DeploymentStatus.SUCCESSFUL, future.get().getDeploymentStatus());
+        verify(deploymentDirectoryManager).markOngoingDeploymentTerminalIfCurrent(
+                deployment, Deployment.TerminalOutcome.SUCCESSFUL);
+    }
+
+    @Test
+    void GIVEN_deployment_cancelled_during_activation_WHEN_wait_returns_THEN_do_not_mark_success() throws Exception {
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+        Deployment deployment = createDeployment(FailureHandlingPolicy.ROLLBACK);
+        AtomicInteger publishCalls = new AtomicInteger();
+        doAnswer(invocation -> {
+            ((Crashable) invocation.getArgument(0)).run();
+            if (publishCalls.getAndIncrement() == 1) {
+                future.cancel(false);
+            }
+            return null;
+        }).when(context).runOnPublishQueueAndWait(any(Crashable.class));
+
+        defaultActivator.activate(createNewConfig(), deployment, System.currentTimeMillis(), future);
+
+        assertTrue(future.isCancelled());
+        verify(deploymentDirectoryManager, never()).markOngoingDeploymentTerminalIfCurrent(
+                any(), eq(Deployment.TerminalOutcome.SUCCESSFUL));
+    }
+
+    @Test
+    void GIVEN_shutdown_started_WHEN_services_finish_THEN_do_not_record_activation_success() throws Exception {
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
+        when(kernelLifecycle.getIsShutdownInitiated()).thenReturn(new AtomicBoolean(true));
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+        Deployment deployment = createDeployment(FailureHandlingPolicy.ROLLBACK);
+
+        defaultActivator.activate(createNewConfig(), deployment, System.currentTimeMillis(), future);
+
+        assertNull(future.get());
+        verify(deploymentDirectoryManager, never()).markOngoingDeploymentTerminalIfCurrent(
+                any(), eq(Deployment.TerminalOutcome.SUCCESSFUL));
+    }
+
+    @Test
+    void GIVEN_success_marker_write_interrupted_WHEN_activation_finished_THEN_leave_result_recoverable()
+            throws Exception {
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+        Deployment deployment = createDeployment(FailureHandlingPolicy.ROLLBACK);
+        doThrow(new ClosedByInterruptException()).when(deploymentDirectoryManager)
+                .markOngoingDeploymentTerminalIfCurrent(deployment, Deployment.TerminalOutcome.SUCCESSFUL);
+
+        try {
+            defaultActivator.activate(createNewConfig(), deployment, System.currentTimeMillis(), future);
+
+            assertNull(future.get());
+            assertTrue(Thread.interrupted(), "interrupt status must be restored");
+            verify(defaultActivator, never()).rollbackConfig(any(), any());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void GIVEN_success_marker_write_fails_WHEN_activation_verified_THEN_keep_success(
+            ExtensionContext context) throws Exception {
+        ignoreExceptionOfType(context, IOException.class);
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+        Deployment deployment = createDeployment(FailureHandlingPolicy.ROLLBACK);
+        doThrow(new IOException("disk full")).when(deploymentDirectoryManager)
+                .markOngoingDeploymentTerminalIfCurrent(deployment, Deployment.TerminalOutcome.SUCCESSFUL);
+
+        defaultActivator.activate(createNewConfig(), deployment, System.currentTimeMillis(), future);
+
+        assertEquals(DeploymentResult.DeploymentStatus.SUCCESSFUL, future.get().getDeploymentStatus());
+        verify(defaultActivator, never()).rollbackConfig(any(), any());
+    }
+
+    @Test
+    void GIVEN_cancellation_is_durable_WHEN_activation_records_success_THEN_do_not_complete_success()
+            throws Exception {
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+        Deployment deployment = createDeployment(FailureHandlingPolicy.ROLLBACK);
+        when(deploymentDirectoryManager.markOngoingDeploymentTerminalIfCurrent(
+                deployment, Deployment.TerminalOutcome.SUCCESSFUL))
+                .thenReturn(Deployment.TerminalOutcome.CANCELED);
+
+        defaultActivator.activate(createNewConfig(), deployment, System.currentTimeMillis(), future);
+
+        assertFalse(future.isDone());
+        verify(deploymentDirectoryManager).markOngoingDeploymentTerminalIfCurrent(
+                deployment, Deployment.TerminalOutcome.SUCCESSFUL);
+    }
+
+    @Test
+    void GIVEN_attempt_record_write_fails_WHEN_activating_THEN_fail_without_merging(ExtensionContext context)
+            throws Exception {
+        ignoreExceptionOfType(context, IOException.class);
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
+        doThrow(new IOException("disk full")).when(deploymentDirectoryManager).recordProcessingAttempt(true);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+
+        defaultActivator.activate(createNewConfig(), createDeployment(FailureHandlingPolicy.ROLLBACK),
+                System.currentTimeMillis(), future);
+
+        assertEquals(DeploymentResult.DeploymentStatus.FAILED_NO_STATE_CHANGE,
+                future.get().getDeploymentStatus());
+        verify(defaultActivator, never()).updateConfiguration(anyLong(), any());
+    }
+
+    @Test
+    void GIVEN_no_directory_and_DO_NOTHING_WHEN_activating_THEN_proceed_without_recovery_record() throws Exception {
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(false);
+        when(endpointSwitchState.isEndpointSwitchDeployment("testId")).thenReturn(false);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+
+        defaultActivator.activate(createNewConfig(), createDeployment(FailureHandlingPolicy.DO_NOTHING),
+                System.currentTimeMillis(), future);
+
+        assertEquals(DeploymentResult.DeploymentStatus.SUCCESSFUL, future.get().getDeploymentStatus());
+        verify(deploymentDirectoryManager, never()).takeRollbackSnapshotUnlessPresent();
+        verify(deploymentDirectoryManager, never()).recordProcessingAttempt(anyBoolean());
+    }
+
+    @Test
+    void GIVEN_snapshot_from_prior_attempt_WHEN_activation_fails_THEN_build_rollback_manager_from_snapshot(
+            ExtensionContext extContext) throws Exception {
+        ignoreExceptionOfType(extContext, ServiceUpdateException.class);
+        Deployment deployment = createDeployment(FailureHandlingPolicy.ROLLBACK);
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
+        when(deploymentDirectoryManager.ongoingDeploymentHasAppliedUnverifiedConfig(deployment)).thenReturn(true);
+        CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
+        AtomicInteger callCount = new AtomicInteger();
+        doAnswer(invocation -> {
+            if (callCount.getAndIncrement() == 0) {
+                ((Crashable) invocation.getArgument(0)).run();
+                return null;
+            }
+            return new ServiceUpdateException("test failure");
+        }).when(context).runOnPublishQueueAndWait(any(Crashable.class));
+        DeploymentConfigMerger.AggregateServicesChangeManager rollbackManager =
+                mock(DeploymentConfigMerger.AggregateServicesChangeManager.class);
+        doReturn(rollbackManager).when(defaultActivator).createRollbackManagerFromSnapshot();
+        doReturn(-1L).when(defaultActivator).rollbackConfig(any(), any());
+
+        defaultActivator.activate(createNewConfig(), deployment, System.currentTimeMillis(), future);
+
+        verify(defaultActivator).createRollbackManagerFromSnapshot();
+        verify(defaultActivator).rollback(any(), eq(future), any(), eq(rollbackManager));
+    }
+
+    @Test
+    void GIVEN_snapshot_read_interrupted_WHEN_starting_carried_rollback_THEN_propagate_interruption()
+            throws Exception {
+        Deployment deployment = mock(Deployment.class);
+        doThrow(new ClosedByInterruptException()).when(defaultActivator).createRollbackManagerFromSnapshot();
+
+        try {
+            assertThrows(InterruptedException.class,
+                    () -> defaultActivator.rollbackCarriedSnapshot(deployment, new IOException("deployment")));
+            assertTrue(Thread.interrupted(), "interrupt status must be restored for the caller");
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void GIVEN_publish_queue_interrupted_WHEN_carried_rollback_runs_THEN_propagate_interruption()
+            throws Exception {
+        Deployment deployment = createDeployment(FailureHandlingPolicy.ROLLBACK);
+        DeploymentConfigMerger.AggregateServicesChangeManager rollbackManager =
+                mock(DeploymentConfigMerger.AggregateServicesChangeManager.class);
+        doReturn(rollbackManager).when(defaultActivator).createRollbackManagerFromSnapshot();
+        doReturn(1L).when(defaultActivator).rollbackConfig(any(), any());
+        when(context.runOnPublishQueueAndWait(any(Crashable.class)))
+                .thenReturn(new InterruptedException("shutdown"));
+
+        try {
+            assertThrows(InterruptedException.class,
+                    () -> defaultActivator.rollbackCarriedSnapshot(deployment, new IOException("deployment")));
+            assertTrue(Thread.interrupted(), "interrupt status must be restored for the caller");
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void GIVEN_carried_rollback_interrupted_WHEN_waiting_THEN_propagate_interruption() throws Exception {
+        Deployment deployment = createDeployment(FailureHandlingPolicy.ROLLBACK);
+        DeploymentConfigMerger.AggregateServicesChangeManager rollbackManager =
+                mock(DeploymentConfigMerger.AggregateServicesChangeManager.class);
+        doReturn(rollbackManager).when(defaultActivator).createRollbackManagerFromSnapshot();
+        doAnswer(invocation -> {
+            CompletableFuture<DeploymentResult> rollbackFuture = invocation.getArgument(1);
+            rollbackFuture.completeExceptionally(new InterruptedException("shutdown"));
+            return null;
+        }).when(defaultActivator).rollback(any(), any(), any(), eq(rollbackManager));
+
+        try {
+            assertThrows(InterruptedException.class,
+                    () -> defaultActivator.rollbackCarriedSnapshot(deployment, new IOException("deployment")));
+            assertTrue(Thread.interrupted(), "interrupt status must be restored for the caller");
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test
@@ -97,8 +337,6 @@ class DefaultActivatorTest {
             ExtensionContext extContext) throws Exception {
         ignoreExceptionOfType(extContext, ServiceUpdateException.class);
         when(endpointSwitchState.isEndpointSwitchDeployment("testId")).thenReturn(true);
-        Path snapshotPath = mock(Path.class);
-        when(deploymentDirectoryManager.getSnapshotFilePath()).thenReturn(snapshotPath);
 
         CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
 
@@ -124,6 +362,8 @@ class DefaultActivatorTest {
     void GIVEN_non_endpoint_switch_with_DO_NOTHING_WHEN_failure_THEN_no_rollback(
             ExtensionContext extContext) throws Exception {
         ignoreExceptionOfType(extContext, ServiceUpdateException.class);
+        // DeploymentService creates the deployment directory before submitting any deployment.
+        when(deploymentDirectoryManager.hasOngoingDeploymentDirectory()).thenReturn(true);
         when(endpointSwitchState.isEndpointSwitchDeployment("testId")).thenReturn(false);
 
         CompletableFuture<DeploymentResult> future = new CompletableFuture<>();
@@ -142,7 +382,9 @@ class DefaultActivatorTest {
 
         assertEquals(DeploymentResult.DeploymentStatus.FAILED_ROLLBACK_NOT_REQUESTED,
                 future.get().getDeploymentStatus());
-        verify(deploymentDirectoryManager, never()).takeConfigSnapshot(any());
+        // The snapshot is now taken for every failure policy: an interrupted deployment must be recoverable
+        // whether or not a failed one would roll back.
+        verify(deploymentDirectoryManager).takeRollbackSnapshotUnlessPresent();
     }
 
     private Deployment createDeployment(FailureHandlingPolicy policy) {
@@ -153,7 +395,7 @@ class DefaultActivatorTest {
                 .build();
         Deployment deployment = mock(Deployment.class);
         when(deployment.getDeploymentDocumentObj()).thenReturn(doc);
-        when(deployment.getId()).thenReturn("testId");
+        lenient().when(deployment.getId()).thenReturn("testId");
         return deployment;
     }
 
