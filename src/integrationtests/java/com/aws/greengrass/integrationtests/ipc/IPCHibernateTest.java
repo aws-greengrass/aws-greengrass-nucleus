@@ -15,6 +15,7 @@ import com.aws.greengrass.util.platforms.unix.linux.CgroupV2;
 import org.apache.commons.lang3.SystemUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -28,10 +29,13 @@ import software.amazon.awssdk.aws.greengrass.model.ResumeComponentRequest;
 import software.amazon.awssdk.crt.io.SocketOptions;
 import software.amazon.awssdk.eventstreamrpc.EventStreamRPCConnection;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -39,10 +43,16 @@ import static com.aws.greengrass.integrationtests.ipc.IPCTestUtils.prepareKernel
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionOfType;
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionUltimateCauseWithMessage;
 import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector.ignoreExceptionWithMessage;
+import static com.github.grantwest.eventually.EventuallyLambdaMatcher.eventuallyEval;
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+// Runs in the single-fork integration-tests-isolated execution: pausing a component freezes its cgroup, and the
+// first cgroup use on a host creates the shared .../greengrass directories, which must not race with other forks.
+@Tag("HostCgroup")
 @ExtendWith({GGExtension.class, MockitoExtension.class})
 class IPCHibernateTest {
     private static final String TARGET_COMPONENT_NAME = "HibernateTarget";
@@ -104,7 +114,10 @@ class IPCHibernateTest {
         assertTrue(component.isPaused());
 
         CgroupManager freezerManager = isCgroupV2Supported() ? CgroupV2.Freezer : CgroupV1.Freezer;
-        assertTrue(freezerManager.isComponentFrozen(TARGET_COMPONENT_NAME));
+        // On cgroup v1, writing FROZEN puts the cgroup in the transitional FREEZING state until every task in it is
+        // frozen, so wait for FROZEN instead of reading the state once.
+        assertThat(() -> isFrozen(freezerManager, TARGET_COMPONENT_NAME),
+                eventuallyEval(is(true), Duration.ofSeconds(5)));
 
         ResumeComponentRequest resumeRequest = new ResumeComponentRequest();
         resumeRequest.setComponentName(TARGET_COMPONENT_NAME);
@@ -112,6 +125,14 @@ class IPCHibernateTest {
 
         assertFalse(component.isPaused());
         assertFalse(freezerManager.isComponentFrozen(TARGET_COMPONENT_NAME));
+    }
+
+    private static boolean isFrozen(CgroupManager freezerManager, String componentName) {
+        try {
+            return freezerManager.isComponentFrozen(componentName);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private boolean isCgroupV2Supported() {

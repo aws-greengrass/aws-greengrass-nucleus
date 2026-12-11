@@ -37,8 +37,11 @@ import vendored.com.microsoft.alm.storage.windows.internal.WindowsCredUtils;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.concurrent.TimeUnit;
 
 import static com.aws.greengrass.componentmanager.KernelConfigResolver.CONFIGURATION_CONFIG_KEY;
@@ -100,13 +103,21 @@ public class BaseITCase {
         if (!PlatformResolver.isWindows) {
             return;
         }
-        // To test runWith on Windows, need to prepare user and credential
-        createWindowsTestUser(WINDOWS_TEST_UESRNAME, WINDOWS_TEST_PASSWORD);
-        createWindowsTestUser(WINDOWS_TEST_UESRNAME_2, WINDOWS_TEST_PASSWORD);
-        WindowsCredUtils.add(WINDOWS_TEST_UESRNAME,
-                WINDOWS_TEST_PASSWORD.getBytes(WindowsCredUtils.getCharsetForSystem()));
-        WindowsCredUtils.add(WINDOWS_TEST_UESRNAME_2,
-                WINDOWS_TEST_PASSWORD.getBytes(WindowsCredUtils.getCharsetForSystem()));
+        // To test runWith on Windows, need to prepare user and credential.
+        // Test classes in several forked JVMs can get here at the same time. The host-wide file lock makes the other
+        // forks wait while one creates the users and loads their profiles (which can take a minute), instead of
+        // seeing "The account already exists" and running processes as a user whose profile is still loading.
+        try (FileChannel lockChannel = FileChannel.open(
+                Paths.get(System.getProperty("java.io.tmpdir"), "greengrass-integ-test-users.lock"),
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock lock = lockChannel.lock()) {
+            createWindowsTestUser(WINDOWS_TEST_UESRNAME, WINDOWS_TEST_PASSWORD);
+            createWindowsTestUser(WINDOWS_TEST_UESRNAME_2, WINDOWS_TEST_PASSWORD);
+            WindowsCredUtils.add(WINDOWS_TEST_UESRNAME,
+                    WINDOWS_TEST_PASSWORD.getBytes(WindowsCredUtils.getCharsetForSystem()));
+            WindowsCredUtils.add(WINDOWS_TEST_UESRNAME_2,
+                    WINDOWS_TEST_PASSWORD.getBytes(WindowsCredUtils.getCharsetForSystem()));
+        }
         // mock runas path
         KernelAlternatives mockKernelAlts = mock(KernelAlternatives.class);
         when(mockKernelAlts.getBinDir()).thenReturn(Paths.get("scripts").toAbsolutePath());
@@ -119,8 +130,8 @@ public class BaseITCase {
         if (!PlatformResolver.isWindows) {
             return;
         }
-        WindowsCredUtils.delete(WINDOWS_TEST_UESRNAME);
-        WindowsCredUtils.delete(WINDOWS_TEST_UESRNAME_2);
+        // The integ-tester credentials are intentionally not deleted: test classes in other forked JVMs may still be
+        // starting processes as these users, and setup() re-adds them idempotently for every class.
         testContext.close();
     }
 

@@ -40,6 +40,7 @@ import org.apache.commons.lang3.SystemUtils;
 import org.hamcrest.collection.IsMapContaining;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -330,6 +331,9 @@ class DeploymentServiceIntegrationTest extends BaseITCase {
         assertThat(resultConfig, IsMapContaining.hasEntry("willBeNullKey", null));
     }
 
+    // Runs in the single-fork integration-tests-isolated execution: the cgroup of RedSignal is keyed only by component
+    // name, and other test classes running in parallel forks also run a RedSignal component.
+    @Tag("HostCgroup")
     @Test
     @EnabledOnOs(OS.LINUX)
     void GIVEN_deployment_with_system_resource_WHEN_receives_deployment_THEN_deployment_succeeds() throws Exception {

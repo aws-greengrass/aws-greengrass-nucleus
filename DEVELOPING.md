@@ -58,9 +58,18 @@ credentials.
 
 Run only unit tests: `mvn test`
 
-Run only integration tests: `mvn surefire:test@integration-tests -Dsurefire.argLine=""`
+Run only integration tests:
+`mvn surefire:test@integration-tests surefire:test@integration-tests-isolated -Dsurefire.argLine=""`
 
 Run both: `mvn verify`
+
+Test classes run in parallel in several forked JVMs, set by the `unit.forkCount` and `integration.forkCount`
+properties in [pom.xml](pom.xml). Add `-Dunit.forkCount=1 -Dintegration.forkCount=1` to run every test class serially
+in one JVM. Integration tests tagged `HostCgroup` change host-wide cgroup state, so `mvn verify` runs them alone in a
+separate `integration-tests-isolated` execution after the parallel integration tests; run them on their own with
+`mvn surefire:test@integration-tests-isolated -Dsurefire.argLine=""`. When `-Dgroups` is given, all selected
+integration tests run in the `integration-tests` execution in one fork (unless `-Dintegration.forkCount` is given) and
+the isolated execution is skipped.
 
 ### End-To-End Tests
 
@@ -83,13 +92,14 @@ mvn surefire:test@integration-tests -Dgroups="E2E" -DexcludedGroups="" -Dsurefir
 
 These commands re-build all tests with test resources, and execute all integration tests tagged with "E2E". It will not
 run any other tests.
+Always select E2E tests with `-Dgroups`: with `-DexcludedGroups=""` alone they run in parallel forks, which is unsafe.
 
 `mvn verify` does not run the E2E tests by default since they take longer and require additional resources.
 
 #### Run E2E tests in parallel
 
-To run E2E tests in parallel, append `-DforkCount=1C -DreuseForks=false` to the test command above. This enables Maven
-to run test classes in parallel with the number of forks up to the number of available CPU cores.
+To run E2E tests in parallel, append `-Dintegration.forkCount=1C -DreuseForks=false` to the test command above. This
+enables Maven to run test classes in parallel with the number of forks up to the number of available CPU cores.
 
 Currently, tests cases within the same class should not run in parallel, due to usages of global resources.
 

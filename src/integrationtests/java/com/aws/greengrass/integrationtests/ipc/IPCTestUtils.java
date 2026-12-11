@@ -65,9 +65,21 @@ public final class IPCTestUtils {
 
     public static Kernel prepareKernelFromConfigFile(String configFile, Class testClass, String... serviceNames)
             throws InterruptedException, IOException {
+        return prepareKernelFromConfigFile(configFile, testClass, (kernel) -> {
+        }, serviceNames);
+    }
+
+    /**
+     * Same as {@link #prepareKernelFromConfigFile(String, Class, String...)}, but calls beforeLaunch with the kernel
+     * after the config file is merged and before the kernel launches.
+     */
+    public static Kernel prepareKernelFromConfigFile(String configFile, Class testClass, Consumer<Kernel> beforeLaunch,
+                                                     String... serviceNames)
+            throws InterruptedException, IOException {
         Kernel kernel = new Kernel();
         NoOpPathOwnershipHandler.register(kernel);
         ConfigPlatformResolver.initKernelWithMultiPlatformConfig(kernel, testClass.getResource(configFile));
+        beforeLaunch.accept(kernel);
         // ensure awaitIpcServiceLatch starts
         CountDownLatch awaitIpcServiceLatch = new CountDownLatch(serviceNames.length);
         GlobalStateChangeListener listener = getListenerForServiceRunning(awaitIpcServiceLatch, serviceNames);

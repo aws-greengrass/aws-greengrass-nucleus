@@ -27,6 +27,7 @@ import com.aws.greengrass.util.platforms.unix.linux.CgroupV2;
 import org.apache.commons.lang3.SystemUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -38,11 +39,13 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -67,6 +70,7 @@ import static com.aws.greengrass.testcommons.testutilities.ExceptionLogProtector
 import static com.aws.greengrass.testcommons.testutilities.SudoUtil.assumeCanSudoShell;
 import static com.aws.greengrass.testcommons.testutilities.TestUtils.createCloseableLogListener;
 import static com.aws.greengrass.util.platforms.unix.UnixPlatform.STDOUT;
+import static com.github.grantwest.eventually.EventuallyLambdaMatcher.eventuallyEval;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -585,6 +589,10 @@ class GenericExternalServiceIntegTest extends BaseITCase {
     }
 
     @EnabledOnOs({OS.LINUX, OS.MAC})
+    // HostCgroup tests run in the single-fork integration-tests-isolated execution. config_run_with_user.yaml sets
+    // Nucleus default systemResourceLimits, so every component (including "main") gets a cgroup. Cgroup directories
+    // are keyed only by component name, so this would affect same-named components of kernels in other forks.
+    @Tag("HostCgroup")
     @ParameterizedTest
     @MethodSource("posixTestUserConfig")
     void GIVEN_posix_default_user_WHEN_runs_THEN_runs_with_default_user(String file, String expectedInstallUser,
@@ -640,6 +648,7 @@ class GenericExternalServiceIntegTest extends BaseITCase {
     }
 
     @EnabledOnOs({OS.LINUX})
+    @Tag("HostCgroup") // sets cgroup limits through config_run_with_user.yaml, see above
     @Test
     void GIVEN_linux_resource_limits_WHEN_it_changes_THEN_component_runs_with_new_resource_limits() throws Exception {
         // Skip test if no proper access available (required for cgroup access)
@@ -849,6 +858,7 @@ class GenericExternalServiceIntegTest extends BaseITCase {
         assertThat(expectedQuota, equalTo(quota));
     }
 
+    @Tag("HostCgroup") // freezes the cgroup of sleeperA, a component name other test classes also use
     @Test
     @EnabledOnOs({OS.LINUX})
     void GIVEN_running_service_WHEN_pause_resume_requested_THEN_pause_resume_Service_and_freeze_thaw_cgroup(
@@ -877,7 +887,10 @@ class GenericExternalServiceIntegTest extends BaseITCase {
         
         // check if component is frozen
         CgroupManager freezerManager = isCgroupV2Supported() ? CgroupV2.Freezer : CgroupV1.Freezer;
-        assertTrue(freezerManager.isComponentFrozen(component.getServiceName()));
+        // On cgroup v1, writing FROZEN puts the cgroup in the transitional FREEZING state until every task in it is
+        // frozen, so wait for FROZEN instead of reading the state once.
+        assertThat(() -> isFrozen(freezerManager, component.getServiceName()),
+                eventuallyEval(is(true), Duration.ofSeconds(5)));
 
         component.resume();
         assertFalse(component.isPaused());
@@ -973,6 +986,14 @@ class GenericExternalServiceIntegTest extends BaseITCase {
         
         assertTrue(stateTransitions.contains(State.UNINSTALLING), "Should transition through UNINSTALLING");
         assertTrue(stateTransitions.contains(State.UNINSTALLED), "Should reach UNINSTALLED");
+    }
+
+    private static boolean isFrozen(CgroupManager freezerManager, String componentName) {
+        try {
+            return freezerManager.isComponentFrozen(componentName);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private boolean isCgroupV2Supported() {
