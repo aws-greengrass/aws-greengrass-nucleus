@@ -502,6 +502,9 @@
                         </goals>
                         <configuration>
                             <skipTests>${skipTests}</skipTests>
+                            <!-- Test classes are spread over several forked JVMs (reused between classes);
+                                 see the unit.forkCount property. -->
+                            <forkCount>${unit.forkCount}</forkCount>
                             <excludes>
                                 <exclude>**/integrationtests/**</exclude>
                             </excludes>
@@ -516,11 +519,37 @@
                         </goals>
                         <configuration>
                             <skipTests>${skipTests}</skipTests>
+                            <forkCount>${integration.forkCount}</forkCount>
                             <includes>
                                 <include>**/integrationtests/**</include>
                             </includes>
                             <groups>${groups}</groups>
+                            <!-- Tests with the integration.isolatedGroups tag run in integration-tests-isolated below -->
+                            <excludedGroups>${excludedGroups},${integration.isolatedGroups}</excludedGroups>
+                        </configuration>
+                    </execution>
+
+                    <!-- Integration tests that change host-wide state (cgroups under /sys/fs/cgroup/.../greengrass,
+                         keyed only by component name) and therefore must not run while kernels in other forks are
+                         running. They run alone, in a single fork, after the parallel integration-tests execution.
+                         A test failure in integration-tests stops the build before this execution runs. -->
+                    <execution>
+                        <id>integration-tests-isolated</id>
+                        <phase>integration-test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <skipTests>${skipTests}</skipTests>
+                            <forkCount>1</forkCount>
+                            <includes>
+                                <include>**/integrationtests/**</include>
+                            </includes>
+                            <groups>${integration.isolatedGroups}</groups>
                             <excludedGroups>${excludedGroups}</excludedGroups>
+                            <!-- A class can have tests in both executions; keep both reports
+                                 (TEST-<class>-isolated.xml) -->
+                            <reportNameSuffix>isolated</reportNameSuffix>
                         </configuration>
                     </execution>
                 </executions>
@@ -855,6 +884,48 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <!-- Active when -Dgroups=... selects tests (e.g. the E2E tests). The selected tests then run exactly as
+                 before parallel forks were introduced: all of them in the integration-tests execution, in one fork
+                 unless -Dintegration.forkCount is given. E2E tests change host networking and use fixed ports, so
+                 they are not safe to run in parallel forks by default. Select E2E tests with -Dgroups: with
+                 -DexcludedGroups= alone they run in integration.forkCount parallel forks. -->
+            <id>custom-test-groups</id>
+            <activation>
+                <property>
+                    <name>groups</name>
+                </property>
+            </activation>
+            <properties>
+                <integration.forkCount>1</integration.forkCount>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>integration-tests</id>
+                                <configuration>
+                                    <!-- Without integration.isolatedGroups, as the isolated execution is skipped.
+                                         With -DexcludedGroups= the main value would be ",", which the JUnit
+                                         launcher rejects as an empty tag list. -->
+                                    <excludedGroups>${excludedGroups}</excludedGroups>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>integration-tests-isolated</id>
+                                <configuration>
+                                    <skipTests>true</skipTests>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>1.8</maven.compiler.source>
@@ -864,6 +935,13 @@
         <skipTests>false</skipTests>
         <excludedGroups>E2E,E2E-INTRUSIVE</excludedGroups>
         <groups></groups>
+        <!-- Number of forked JVMs that run test classes in parallel, per surefire execution. Override on the
+             command line, e.g. -Dunit.forkCount=1 -Dintegration.forkCount=1 runs every test class serially in
+             one JVM. A value ending in C is multiplied by the number of available CPU cores. -->
+        <unit.forkCount>4</unit.forkCount>
+        <integration.forkCount>3</integration.forkCount>
+        <!-- JUnit tag of integration tests that must not run concurrently with other kernels -->
+        <integration.isolatedGroups>HostCgroup</integration.isolatedGroups>
         <greengrassjar.name>Greengrass</greengrassjar.name>
         <lastVersion>2.18.0-SNAPSHOT</lastVersion>
     </properties>

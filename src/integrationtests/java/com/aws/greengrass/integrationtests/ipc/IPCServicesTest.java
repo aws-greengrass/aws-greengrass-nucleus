@@ -79,6 +79,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static com.aws.greengrass.componentmanager.KernelConfigResolver.CONFIGURATION_CONFIG_KEY;
+import static com.aws.greengrass.deployment.DeviceConfiguration.DEVICE_PARAM_IPC_SOCKET_PATH;
+import static com.aws.greengrass.deployment.DeviceConfiguration.SYSTEM_NAMESPACE_KEY;
 import static com.aws.greengrass.integrationtests.ipc.IPCTestUtils.TEST_SERVICE_NAME;
 import static com.aws.greengrass.integrationtests.ipc.IPCTestUtils.prepareKernelFromConfigFile;
 import static com.aws.greengrass.ipc.IPCEventStreamService.NUCLEUS_DOMAIN_SOCKET_FILEPATH_FOR_COMPONENT;
@@ -111,7 +113,13 @@ class IPCServicesTest extends BaseITCase {
 
     @BeforeAll
     static void beforeAll() throws InterruptedException, ExecutionException, IOException {
-        kernel = prepareKernelFromConfigFile("ipc.yaml", IPCServicesTest.class, TEST_SERVICE_NAME);
+        // Relocate the IPC socket (checked by Given_assign_path_for_ipcSocket_...) into this class's unique kernel
+        // root instead of a fixed host path, so test classes running in other forked JVMs cannot bind or delete
+        // the same socket.
+        kernel = prepareKernelFromConfigFile("ipc.yaml", IPCServicesTest.class, (k) -> k.getConfig()
+                .lookup(SYSTEM_NAMESPACE_KEY, DEVICE_PARAM_IPC_SOCKET_PATH)
+                .withValue(k.getNucleusPaths().rootPath().resolve("ipcFolder").resolve("ipc.socket").toString()),
+                TEST_SERVICE_NAME);
         String authToken = IPCTestUtils.getAuthTokeForService(kernel, TEST_SERVICE_NAME);
         socketOptions = TestUtils.getSocketOptionsForIPC();
         clientConnection = IPCTestUtils.connectToGGCOverEventStreamIPC(socketOptions, authToken, kernel);

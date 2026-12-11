@@ -891,6 +891,8 @@ class DeploymentTaskIntegrationTest extends BaseITCase {
      * Start a service running with a user, then deploy an update to change the user and ensure the correct user stops
      * the process and starts the new one.
      */
+    // Not tagged HostCgroup although it sets cgroup limits: only this class runs CustomerAppStartupShutdown, so no
+    // other fork uses that cgroup, and this is the only cgroup user in the parallel integration-tests execution.
     @Test
     @Order(9) // deploy before tests that break services
     void GIVEN_a_deployment_with_runwith_config_WHEN_submitted_THEN_runwith_updated() throws Exception {
