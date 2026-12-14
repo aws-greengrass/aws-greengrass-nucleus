@@ -29,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -79,10 +80,10 @@ public class KernelUpdateDeploymentTask implements DeploymentTask {
             result = deploymentResultCompletableFuture.get();
         } catch (InterruptedException | ExecutionException | CancellationException e) {
             // nothing to report when deployment is cancelled
-            sweepStaleVersions();
+            sweepStaleVersions(null);
             return null;
         }
-        sweepStaleVersions();
+        sweepStaleVersions(result);
         return result;
 
     }
@@ -97,10 +98,25 @@ public class KernelUpdateDeploymentTask implements DeploymentTask {
      * deliberately, so the sweep has to run; the versions this deployment targets are already listed as
      * running in the merged config, so they are kept without passing a version map.
      */
-    private void sweepStaleVersions() {
+    private void sweepStaleVersions(DeploymentResult result) {
         boolean wasInterrupted = Thread.interrupted();
         try {
-            componentManager.cleanupStaleVersions();
+            boolean deploymentAborted = result == null
+                    || !DeploymentResult.DeploymentStatus.SUCCESSFUL.equals(result.getDeploymentStatus());
+            if (!deploymentAborted) {
+                componentManager.cleanupStaleVersions();
+                return;
+            }
+            Map<String, Set<String>> rollbackBaselineVersions;
+            try {
+                rollbackBaselineVersions = kernel.getContext().get(DeploymentDirectoryManager.class)
+                        .findRollbackBaselineVersions();
+            } catch (IOException e) {
+                logger.atWarn().setCause(e)
+                        .log("Unable to read rollback baseline versions; skipping stale version cleanup");
+                return;
+            }
+            componentManager.cleanupStaleVersions(true, null, rollbackBaselineVersions);
         } finally {
             if (wasInterrupted) {
                 Thread.currentThread().interrupt();

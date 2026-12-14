@@ -9,6 +9,7 @@ package com.aws.greengrass.deployment;
 import com.aws.greengrass.config.Topics;
 import com.aws.greengrass.dependency.Context.Value;
 import com.aws.greengrass.dependency.State;
+import com.aws.greengrass.deployment.activator.DefaultActivator;
 import com.aws.greengrass.deployment.activator.DeploymentActivator;
 import com.aws.greengrass.deployment.activator.DeploymentActivatorFactory;
 import com.aws.greengrass.deployment.activator.KernelUpdateActivator;
@@ -46,6 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 
@@ -120,6 +122,64 @@ public class DeploymentConfigMerger {
         }
 
         return totallyCompleteFuture;
+    }
+
+    static final class CarriedRollbackFuture extends CompletableFuture<DeploymentResult> {
+        private final AtomicBoolean claimed = new AtomicBoolean(false);
+
+        boolean claimStart() {
+            return claimed.compareAndSet(false, true);
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            if (!claimed.compareAndSet(false, true)) {
+                return false;
+            }
+            return super.cancel(false);
+        }
+    }
+
+    /**
+     * Restore a carried rollback baseline when a deployment fails before it reaches normal activation.
+     *
+     * @param deployment deployment whose carried baseline must be restored
+     * @param failureCause failure that prevented activation
+     * @return future completed after rollback runs through the deployment's component update policy
+     */
+    @SuppressWarnings("PMD.AvoidCatchingGenericException")
+    public Future<DeploymentResult> rollbackCarriedSnapshot(Deployment deployment, Throwable failureCause) {
+        DeploymentDocument deploymentDocument = deployment.getDeploymentDocumentObj();
+        CarriedRollbackFuture resultFuture = new CarriedRollbackFuture();
+        Runnable rollbackAction = () -> {
+            if (!resultFuture.claimStart()) {
+                return;
+            }
+            try {
+                resultFuture.complete(new DefaultActivator(kernel)
+                        .rollbackCarriedSnapshot(deployment, failureCause));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                resultFuture.completeExceptionally(e);
+            } catch (RuntimeException e) {
+                resultFuture.completeExceptionally(e);
+            } catch (Error e) {
+                resultFuture.completeExceptionally(e);
+                throw e;
+            }
+        };
+        if (DeploymentComponentUpdatePolicyAction.NOTIFY_COMPONENTS
+                .equals(deploymentDocument.getComponentUpdatePolicy().getComponentUpdatePolicyAction())) {
+            kernel.getContext().get(UpdateSystemPolicyService.class)
+                    .addUpdateAction(deploymentDocument.getDeploymentId(),
+                            new UpdateAction(deploymentDocument.getDeploymentId(), false,
+                                    deploymentDocument.getComponentUpdatePolicy().getTimeout(), rollbackAction::run));
+        } else {
+            logger.atInfo().log("Deployment rollback is configured to skip update policy check,"
+                    + " not waiting for disruptable time to update");
+            executorService.execute(rollbackAction);
+        }
+        return resultFuture;
     }
 
     private void updateActionForDeployment(Map<String, Object> newConfig, Deployment deployment,

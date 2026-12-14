@@ -14,6 +14,7 @@ import com.aws.greengrass.componentmanager.models.ComponentIdentifier;
 import com.aws.greengrass.componentmanager.models.ComponentRequirementIdentifier;
 import com.aws.greengrass.config.Node;
 import com.aws.greengrass.config.Topics;
+import com.aws.greengrass.dependency.Context;
 import com.aws.greengrass.deployment.exceptions.DeploymentTaskFailureException;
 import com.aws.greengrass.deployment.model.Deployment;
 import com.aws.greengrass.deployment.model.DeploymentDocument;
@@ -277,7 +278,8 @@ public class DefaultDeploymentTask implements DeploymentTask {
                     boolean wasInterrupted = Thread.interrupted();
                     try {
                         componentManager.cleanupStaleVersions(isDeploymentAborted,
-                                currentDeploymentComponentVersions);
+                                currentDeploymentComponentVersions,
+                                isDeploymentAborted ? rollbackBaselineVersions() : Collections.emptyMap());
                     } finally {
                         if (wasInterrupted) {
                             Thread.currentThread().interrupt();
@@ -289,6 +291,27 @@ public class DefaultDeploymentTask implements DeploymentTask {
                             .log("Failed to clean up stale component versions");
                 }
             }
+        }
+    }
+
+    /**
+     * The versions the ongoing deployment's rollback snapshot names. While the deployment has not succeeded, the
+     * device may still be returned to that snapshot, by its own rollback, by a launch that restores it, or as the
+     * baseline the next deployment carries forward, so the stale-version sweep must keep them even when live
+     * configuration no longer names them.
+     */
+    @SuppressWarnings("PMD.CloseResource") // the kernel's context is not ours to close
+    private Map<String, Set<String>> rollbackBaselineVersions() {
+        Context context = deploymentServiceConfig == null ? null : deploymentServiceConfig.getContext();
+        if (context == null) {
+            return Collections.emptyMap();
+        }
+        try {
+            return context.get(DeploymentDirectoryManager.class).findRollbackBaselineVersions();
+        } catch (IOException e) {
+            logger.atWarn(DEPLOYMENT_TASK_EVENT_TYPE).setCause(e)
+                    .log("Unable to read the versions the rollback snapshot names; keeping nothing extra");
+            return Collections.emptyMap();
         }
     }
 

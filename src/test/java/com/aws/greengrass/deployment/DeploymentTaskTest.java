@@ -149,7 +149,7 @@ class DeploymentTaskTest {
     private void verifyCleanupKeptResolvedVersions() {
         verify(mockComponentManager).cleanupStaleVersions(eq(true), argThat(
                 versions -> versions != null
-                        && "1.0.0".equals(versions.get(COMPONENT_2_ROOT_PACKAGE_NAME))));
+                        && "1.0.0".equals(versions.get(COMPONENT_2_ROOT_PACKAGE_NAME))), any());
     }
 
     private void assertInterrupted(FutureTask<DeploymentResult> futureTask) {
@@ -208,7 +208,7 @@ class DeploymentTaskTest {
         when(mockThingGroupHelper.listThingGroupsForDevice(anyInt())).thenThrow(InterruptedException.class);
         assertThrows(InterruptedException.class, deploymentTask::call);
         // exited before resolution, so the targets are unknown and the cleanup must not run
-        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any());
+        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any(), any());
     }
 
     @Test
@@ -227,7 +227,7 @@ class DeploymentTaskTest {
         verify(mockKernelConfigResolver, times(0)).resolve(anyList(), eq(deploymentDocument), anyList(), any(Long.class));
         verify(mockDeploymentConfigMerger, times(0)).mergeInNewConfig(any(), any(), any(Long.class));
         // exited before resolution, so the targets are unknown and the cleanup must not run
-        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any());
+        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any(), any());
     }
 
     @Test
@@ -262,7 +262,7 @@ class DeploymentTaskTest {
         verify(mockKernelConfigResolver, times(0)).resolve(anyList(), eq(deploymentDocument), anyList(), any(Long.class));
         verify(mockDeploymentConfigMerger, times(0)).mergeInNewConfig(any(), any(), any(Long.class));
         // exited before resolution, so the targets are unknown and the cleanup must not run
-        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any());
+        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any(), any());
     }
 
     @Test
@@ -377,7 +377,7 @@ class DeploymentTaskTest {
         
         DeploymentResult result = deploymentTask.call();
         
-        verify(mockComponentManager).cleanupStaleVersions(eq(false), any());
+        verify(mockComponentManager).cleanupStaleVersions(eq(false), any(), any());
         assertEquals(DeploymentResult.DeploymentStatus.SUCCESSFUL, result.getDeploymentStatus());
     }
 
@@ -393,7 +393,7 @@ class DeploymentTaskTest {
         
         DeploymentResult result = deploymentTask.call();
         
-        verify(mockComponentManager).cleanupStaleVersions(eq(true), any());
+        verify(mockComponentManager).cleanupStaleVersions(eq(true), any(), any());
         assertEquals(DeploymentResult.DeploymentStatus.FAILED_NO_STATE_CHANGE, result.getDeploymentStatus());
     }
 
@@ -407,7 +407,7 @@ class DeploymentTaskTest {
         
         assertThrows(RuntimeException.class, () -> deploymentTask.call());
         
-        verify(mockComponentManager).cleanupStaleVersions(eq(true), any());
+        verify(mockComponentManager).cleanupStaleVersions(eq(true), any(), any());
     }
 
     /**
@@ -426,7 +426,7 @@ class DeploymentTaskTest {
         DeploymentResult result = deploymentTask.call();
 
         assertEquals(DeploymentResult.DeploymentStatus.FAILED_NO_STATE_CHANGE, result.getDeploymentStatus());
-        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any());
+        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any(), any());
     }
 
     /**
@@ -443,7 +443,7 @@ class DeploymentTaskTest {
         DeploymentResult result = deploymentTask.call();
 
         assertEquals(DeploymentResult.DeploymentStatus.FAILED_NO_STATE_CHANGE, result.getDeploymentStatus());
-        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any());
+        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any(), any());
     }
 
     /**
@@ -469,7 +469,7 @@ class DeploymentTaskTest {
 
         t.join(5000);
         assertFalse(t.isAlive());
-        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any());
+        verify(mockComponentManager, never()).cleanupStaleVersions(anyBoolean(), any(), any());
     }
 
     /**
@@ -518,7 +518,7 @@ class DeploymentTaskTest {
         doAnswer(invocation -> {
             interruptedDuringSweep.set(Thread.currentThread().isInterrupted());
             return null;
-        }).when(mockComponentManager).cleanupStaleVersions(anyBoolean(), any());
+        }).when(mockComponentManager).cleanupStaleVersions(anyBoolean(), any(), any());
 
         assertThrows(InterruptedException.class, deploymentTask::call);
 
@@ -538,7 +538,7 @@ class DeploymentTaskTest {
                 .thenReturn(CompletableFuture.completedFuture(
                         new DeploymentResult(DeploymentResult.DeploymentStatus.SUCCESSFUL, null)));
         doThrow(new RuntimeException("cleanup blew up"))
-                .when(mockComponentManager).cleanupStaleVersions(anyBoolean(), any());
+                .when(mockComponentManager).cleanupStaleVersions(anyBoolean(), any(), any());
 
         DeploymentResult result = deploymentTask.call();
 
@@ -567,7 +567,7 @@ class DeploymentTaskTest {
                     return Collections.emptyMap();
                 });
         doThrow(new RuntimeException("cleanup blew up"))
-                .when(mockComponentManager).cleanupStaleVersions(anyBoolean(), any());
+                .when(mockComponentManager).cleanupStaleVersions(anyBoolean(), any(), any());
 
         assertThrows(InterruptedException.class, deploymentTask::call);
 
@@ -592,7 +592,7 @@ class DeploymentTaskTest {
         when(mockPreparePackagesFuture.get())
                 .thenThrow(new ExecutionException(new PackageLoadingException("cannot load recipe")));
         doThrow(new RuntimeException("cleanup blew up"))
-                .when(mockComponentManager).cleanupStaleVersions(anyBoolean(), any());
+                .when(mockComponentManager).cleanupStaleVersions(anyBoolean(), any(), any());
 
         DeploymentResult result = deploymentTask.call();
 
