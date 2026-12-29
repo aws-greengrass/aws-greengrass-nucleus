@@ -295,6 +295,54 @@ class WildcardTrieTest {
     }
 
     @Test
+    void testMQTTSinglelevelWildcardNotMatchingRequestedMultilevelWildcard() {
+        // A requested # covers more levels than a policy + allows
+        WildcardTrie rt = new WildcardTrie();
+        rt.add("123/fgh/+");
+        assertTrue(rt.matchesMQTT("123/fgh/ert"));
+        assertTrue(rt.matchesMQTT("123/fgh/+"));
+        assertFalse(rt.matchesMQTT("123/fgh/#"));
+        assertFalse(rt.matchesMQTT("123/fgh/12/34"));
+
+        WildcardTrie rt1 = new WildcardTrie();
+        rt1.add("+");
+        assertTrue(rt1.matchesMQTT("abc"));
+        assertTrue(rt1.matchesMQTT("+"));
+        assertFalse(rt1.matchesMQTT("#"));
+
+        WildcardTrie rt2 = new WildcardTrie();
+        rt2.add("+/+");
+        assertTrue(rt2.matchesMQTT("a/+"));
+        assertFalse(rt2.matchesMQTT("a/#"));
+        assertFalse(rt2.matchesMQTT("+/#"));
+
+        // a/# also covers topic a, which a/+/# does not
+        WildcardTrie rt3 = new WildcardTrie();
+        rt3.add("a/+/#");
+        assertTrue(rt3.matchesMQTT("a/b"));
+        assertTrue(rt3.matchesMQTT("a/b/#"));
+        assertTrue(rt3.matchesMQTT("a/+/#"));
+        assertFalse(rt3.matchesMQTT("a/#"));
+
+        // A root + has no parent topic, so +/# covers #
+        WildcardTrie rt5 = new WildcardTrie();
+        rt5.add("+/#");
+        assertTrue(rt5.matchesMQTT("#"));
+        assertTrue(rt5.matchesMQTT("a/#"));
+
+        // A policy # still allows a requested #
+        WildcardTrie rt4 = new WildcardTrie();
+        rt4.add("a/#");
+        assertTrue(rt4.matchesMQTT("a/#"));
+        assertTrue(rt4.matchesMQTT("a/b/#"));
+        assertTrue(rt4.matchesMQTT("a/+/c"));
+
+        // STANDARD lookup keeps treating the wildcards as literal characters
+        assertFalse(rt.matchesStandard("123/fgh/#"));
+        assertFalse(rt1.matchesStandard("#"));
+    }
+
+    @Test
     void testMultipleWildcardsMatching() {
         WildcardTrie rt = new WildcardTrie();
         rt.add("xyz*/+/*room/#");

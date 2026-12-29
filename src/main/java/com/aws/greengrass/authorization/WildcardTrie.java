@@ -41,6 +41,7 @@ public class WildcardTrie {
     private boolean isWildcard;
     private boolean isMQTTWildcard;
     private boolean matchAll;
+    private boolean isFirstLevel;
     private final Map<String, WildcardTrie> children =
             new DefaultConcurrentHashMap<>(WildcardTrie::new);
 
@@ -128,6 +129,7 @@ public class WildcardTrie {
             if (currentChar == singleLevelWildcardChar) {
                 current = current.add(sb.toString(), false);
                 current = current.children.get(MQTT_SINGLELEVEL_WILDCARD);
+                current.isFirstLevel |= i == 0;
                 if (i == subjectLength - 1) {
                     current.isTerminal = true;
                     // check if '+' wildcard usage is valid
@@ -253,7 +255,9 @@ public class WildcardTrie {
             return true;
         }
         if (isMQTTWildcard) {
-            if (matchAll || (isTerminal && (str.indexOf(MQTT_LEVEL_SEPARATOR) == -1))) {
+            // A + level must not match a requested # level, which covers more than one level
+            if (matchAll || (isTerminal && (str.indexOf(MQTT_LEVEL_SEPARATOR) == -1)
+                    && !MQTT_MULTILEVEL_WILDCARD.equals(str))) {
                 return true;
             }
         }
@@ -315,7 +319,11 @@ public class WildcardTrie {
                 while (foundChildIndex >= 0
                         && foundChildIndex < str.length()
                         && (str.substring(0,foundChildIndex).indexOf(MQTT_LEVEL_SEPARATOR) == -1)) {
-                    matchingChildren.put(str.substring(foundChildIndex + keyLength), value);
+                    String remaining = str.substring(foundChildIndex + keyLength);
+                    // Skip when a non-root + matches an empty level and hands a requested # to the rest of the policy
+                    if (isFirstLevel || !(keyLength == 0 && MQTT_MULTILEVEL_WILDCARD.equals(remaining))) {
+                        matchingChildren.put(remaining, value);
+                    }
                     foundChildIndex = str.indexOf(key, foundChildIndex + 1);
                 }
             }
