@@ -1,0 +1,45 @@
+---
+services:
+  aws.greengrass.Nucleus:
+    componentType: NUCLEUS
+    configuration:
+      runWithDefault:
+        windowsUser: integ-tester
+        posixUser: nobody
+
+  main:
+    dependencies:
+      - env_check_service
+    lifecycle:
+      posix:
+        run:
+          echo "Running main"
+  env_check_service:
+    setenv:
+      RT_RECIPE_VAR: recipe-42
+      # classic sudo removes PYTHONPATH even with -E, so the component must not get it from sudo-rs either
+      PYTHONPATH: /opt/env-check/py
+    lifecycle:
+      install:
+        setenv:
+          RT_STEP_VAR: step-install
+        script:
+          posix: |-
+            if [ -n "$SVCUID" ]; then svcuid=set; else svcuid=missing; fi
+            if [ -n "$AWS_GG_NUCLEUS_DOMAIN_SOCKET_FILEPATH_FOR_COMPONENT" ]; then socket=set; else socket=missing; fi
+            if [ -n "$PYTHONPATH" ]; then pythonpath=set; else pythonpath=missing; fi
+            u=`id -un`
+            if [ "$HOME" = "`getent passwd $u | cut -d: -f6`" ]; then home=match; else home=mismatch; fi
+            echo "ENVCHECK stepvar=$RT_STEP_VAR user=$u recipe=$RT_RECIPE_VAR svcuid=$svcuid socket=$socket pythonpath=$pythonpath home=$home"
+      run:
+        setenv:
+          RT_STEP_VAR: step-run
+        script:
+          posix: |-
+            if [ -n "$SVCUID" ]; then svcuid=set; else svcuid=missing; fi
+            if [ -n "$AWS_GG_NUCLEUS_DOMAIN_SOCKET_FILEPATH_FOR_COMPONENT" ]; then socket=set; else socket=missing; fi
+            if [ -n "$PYTHONPATH" ]; then pythonpath=set; else pythonpath=missing; fi
+            u=`id -un`
+            if [ "$HOME" = "`getent passwd $u | cut -d: -f6`" ]; then home=match; else home=mismatch; fi
+            echo "ENVCHECK stepvar=$RT_STEP_VAR user=$u recipe=$RT_RECIPE_VAR svcuid=$svcuid socket=$socket pythonpath=$pythonpath home=$home"
+    version: 1.0.0

@@ -49,6 +49,7 @@ class KernelTest extends BaseITCase {
             {new ExpectedStdoutPattern(0, "MAIN IS RUNNING", "Main service"),
                     new ExpectedStdoutPattern(0, "tick-tock", "ticktock did not execute 3 times", 3),
                     new ExpectedStdoutPattern(0, "ANSWER=42", "global setenv"),
+                    new ExpectedStdoutPattern(0, "SVCUID=", "SVCUID env"),
                     new ExpectedStdoutPattern(0, "JUSTME=fancy a spot of tea?", "local setenv in main service"),
                     new ExpectedStdoutPattern(1, "NEWMAIN", "Assignment to 'run' script'")};
 
