@@ -19,6 +19,7 @@ import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
@@ -91,9 +92,20 @@ public class UnixExec extends Exec {
             decorated = shellDecorator.decorate(decorated);
         }
         if (userDecorator != null) {
+            // The decorator asks for the names only when its command line lists them, so a command that keeps the
+            // environment with -E, or that runs without sudo, neither computes them nor warns about a name that a
+            // list cannot carry
+            userDecorator.withEnvironmentNames(() -> SudoEnvironment.namesToPreserve(processEnvironment(), logger));
             decorated = userDecorator.decorate(decorated);
         }
         return decorated;
+    }
+
+    // The environment createProcess() gives the process: the Nucleus process environment overlaid with this command's
+    private Map<String, String> processEnvironment() {
+        Map<String, String> env = new HashMap<>(System.getenv());
+        env.putAll(environment);
+        return env;
     }
 
     @Override
