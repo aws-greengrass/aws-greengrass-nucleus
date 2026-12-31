@@ -49,7 +49,7 @@ services:
       windows:
         run: >-
           powershell -command while(1) {echo ANSWER=$env:ANSWER;
-          echo JUSTME=$env:JUSTME; sleep 5; echo 'MAIN IS RUNNING'; }
+          echo SVCUID=$env:SVCUID; echo JUSTME=$env:JUSTME; sleep 5; echo 'MAIN IS RUNNING'; }
     dependencies:
       macos:
         - git
